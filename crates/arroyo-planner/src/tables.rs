@@ -173,6 +173,7 @@ pub(crate) fn produce_optimized_plan(
         Arc::new(UnionsToFilter::new()),
         Arc::new(SimplifyExpressions::new()),
         Arc::new(crate::optimizer::SimplifyStreamingPredicates),
+        Arc::new(crate::optimizer::EliminateRedundantDistinct),
         Arc::new(ReplaceDistinctWithAggregate::new()),
         // EliminateJoin can turn inner joins into semi joins or remove
         // an outer-join input. Arroyo still needs both sides' event timestamps,
@@ -200,6 +201,7 @@ pub(crate) fn produce_optimized_plan(
         // The previous optimizations added expressions and projections,
         // that might benefit from the following rules
         Arc::new(EliminateGroupByConstant::new()),
+        Arc::new(crate::optimizer::MinimizeGroupByViaEqualities),
         Arc::new(CommonSubexprEliminate::new()),
         Arc::new(ExtractLeafExpressions::new()),
         Arc::new(PushDownLeafProjections::new()),

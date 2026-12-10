@@ -4,8 +4,8 @@ use std::sync::Arc;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchemaRef, JoinType, Result, ScalarValue};
 use datafusion::logical_expr::{
-    BinaryExpr, Case, Expr, ExprSchemable, Filter, LogicalPlan, Operator, Projection, Volatility,
-    lit,
+    Aggregate, BinaryExpr, Case, Distinct, Expr, ExprSchemable, Filter, LogicalPlan, Operator,
+    Projection, Volatility, lit,
 };
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
@@ -789,6 +789,276 @@ pub(crate) fn post_rewrite_pushdown_filters(plan: LogicalPlan) -> Result<Logical
     Ok(current)
 }
 
+/// Eliminate redundant `DISTINCT` over an `Aggregate` (`CypherLean/Optimize/DistinctTopK.lean`).
+///
+/// Must run before `ReplaceDistinctWithAggregate`. When `DISTINCT` sits directly above an
+/// `Aggregate` (or a `Projection` that preserves all `group_expr` columns of an `Aggregate`,
+/// including any window column), every row is already unique and `DISTINCT` is a no-op.
+#[derive(Debug, Default)]
+pub struct EliminateRedundantDistinct;
+
+/// Returns a set of columns that are guaranteed to uniquely identify every output row
+/// of `plan` (currently derived from an underlying `Aggregate`'s full `group_expr` list,
+/// preserved through `Filter`, `SubqueryAlias`, and key-preserving `Projection`s).
+fn unique_key_columns(plan: &LogicalPlan) -> Option<HashSet<Column>> {
+    match plan {
+        LogicalPlan::Aggregate(agg) => {
+            let cols = (0..agg.group_expr.len())
+                .map(|i| {
+                    let (q, f) = agg.schema.qualified_field(i);
+                    Column::new(q.cloned(), f.name())
+                })
+                .collect();
+            Some(cols)
+        }
+        LogicalPlan::Filter(f) => unique_key_columns(&f.input),
+        LogicalPlan::SubqueryAlias(sa) => {
+            let child_keys = unique_key_columns(&sa.input)?;
+            let mut out = HashSet::new();
+            for c in child_keys {
+                let idx = sa.input.schema().index_of_column(&c).ok()?;
+                let (q, f) = sa.schema.qualified_field(idx);
+                out.insert(Column::new(q.cloned(), f.name()));
+            }
+            Some(out)
+        }
+        LogicalPlan::Projection(proj) => {
+            let child_keys = unique_key_columns(&proj.input)?;
+            let mut out = HashSet::new();
+            for req in &child_keys {
+                let mut mapped = None;
+                for (i, expr) in proj.expr.iter().enumerate() {
+                    if let Expr::Column(c) = expr.clone().unalias()
+                        && let Ok((q, f)) = proj.input.schema().qualified_field_from_column(&c)
+                        && Column::new(q.cloned(), f.name()) == *req
+                    {
+                        let (oq, of) = proj.schema.qualified_field(i);
+                        mapped = Some(Column::new(oq.cloned(), of.name()));
+                        break;
+                    }
+                }
+                out.insert(mapped?);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+impl OptimizerRule for EliminateRedundantDistinct {
+    fn name(&self) -> &str {
+        "arroyo_eliminate_redundant_distinct"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
+    }
+
+    fn supports_rewrite(&self) -> bool {
+        true
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        _config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let LogicalPlan::Distinct(Distinct::All(input)) = plan else {
+            return Ok(Transformed::no(plan));
+        };
+
+        if unique_key_columns(&input).is_some() {
+            Ok(Transformed::yes(Arc::unwrap_or_clone(input)))
+        } else {
+            Ok(Transformed::no(LogicalPlan::Distinct(Distinct::All(input))))
+        }
+    }
+}
+
+/// Collect guaranteed `col1 = col2` equalities from `Filter` and `Inner` `Join` nodes
+/// below an `Aggregate`.
+fn collect_guaranteed_col_equalities(plan: &LogicalPlan, out: &mut Vec<(Column, Column)>) {
+    match plan {
+        LogicalPlan::Filter(f) => {
+            for c in split_conjuncts(&f.predicate) {
+                if let Some((a, b)) = extract_col_col_eq(&c) {
+                    if let (Some(ra), Some(rb)) = (resolve_column(plan, &a), resolve_column(plan, &b))
+                    {
+                        out.push((ra, rb));
+                    }
+                }
+            }
+            collect_guaranteed_col_equalities(&f.input, out);
+        }
+        LogicalPlan::Join(j) if j.join_type == JoinType::Inner => {
+            for (l, r) in &j.on {
+                if let (Expr::Column(lc), Expr::Column(rc)) = (l, r)
+                    && let (Some(rl), Some(rr)) =
+                        (resolve_column(plan, lc), resolve_column(plan, rc))
+                {
+                    out.push((rl, rr));
+                }
+            }
+            if let Some(filter) = &j.filter {
+                for c in split_conjuncts(filter) {
+                    if let Some((a, b)) = extract_col_col_eq(&c)
+                        && let (Some(ra), Some(rb)) =
+                            (resolve_column(plan, &a), resolve_column(plan, &b))
+                    {
+                        out.push((ra, rb));
+                    }
+                }
+            }
+            collect_guaranteed_col_equalities(&j.left, out);
+            collect_guaranteed_col_equalities(&j.right, out);
+        }
+        LogicalPlan::SubqueryAlias(sa) => {
+            collect_guaranteed_col_equalities(&sa.input, out);
+        }
+        _ => {}
+    }
+}
+
+/// Minimize `GROUP BY` keys using guaranteed column equalities (`CypherLean/Optimize/GroupByElim.lean`).
+///
+/// When an `Aggregate` groups by both `a.k` and `b.k` over an `Inner` equijoin `ON a.k = b.k`
+/// (or a `Filter` enforcing `a.k = b.k`), `b.k` is functionally determined by `a.k`. Dropping
+/// `b.k` from `group_expr` and projecting `a.k AS b.k` above the aggregate shrinks shuffle
+/// and state keys without changing results.
+#[derive(Debug, Default)]
+pub struct MinimizeGroupByViaEqualities;
+
+impl OptimizerRule for MinimizeGroupByViaEqualities {
+    fn name(&self) -> &str {
+        "arroyo_minimize_group_by_via_equalities"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
+    }
+
+    fn supports_rewrite(&self) -> bool {
+        true
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        _config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let LogicalPlan::Aggregate(agg) = plan else {
+            return Ok(Transformed::no(plan));
+        };
+        if agg.group_expr.len() < 2 {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+        }
+
+        let mut eqs = Vec::new();
+        collect_guaranteed_col_equalities(&agg.input, &mut eqs);
+        if eqs.is_empty() {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+        }
+
+        let mut adj: HashMap<Column, Vec<Column>> = HashMap::new();
+        for (a, b) in eqs {
+            adj.entry(a.clone()).or_default().push(b.clone());
+            adj.entry(b).or_default().push(a);
+        }
+
+        // For each group_expr index, check if it is a Column equated to an earlier group_expr Column.
+        let mut kept_indices: Vec<usize> = Vec::new();
+        let mut kept_cols: Vec<(usize, Column)> = Vec::new();
+        // Maps dropped group_expr index -> index in `new_group_expr` of the representative column.
+        let mut dropped_to_rep: HashMap<usize, usize> = HashMap::new();
+
+        for (idx, expr) in agg.group_expr.iter().enumerate() {
+            if let Expr::Column(c) = expr
+                && let Some(resolved) = resolve_column(&agg.input, c)
+            {
+                // BFS to see if `resolved` reaches any already-kept group column.
+                let mut visited = HashSet::new();
+                let mut stack = vec![resolved.clone()];
+                visited.insert(resolved.clone());
+                let mut found_rep: Option<usize> = None;
+                while let Some(curr) = stack.pop() {
+                    if let Some((new_pos, _)) = kept_cols.iter().find(|(_, kc)| kc == &curr) {
+                        found_rep = Some(*new_pos);
+                        break;
+                    }
+                    if let Some(neighbors) = adj.get(&curr) {
+                        for n in neighbors {
+                            if visited.insert(n.clone()) {
+                                stack.push(n.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(rep_new_idx) = found_rep {
+                    dropped_to_rep.insert(idx, rep_new_idx);
+                    continue;
+                }
+                let new_pos = kept_indices.len();
+                kept_indices.push(idx);
+                kept_cols.push((new_pos, resolved));
+            } else {
+                kept_indices.push(idx);
+            }
+        }
+
+        if dropped_to_rep.is_empty() {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+        }
+
+        let orig_schema = agg.schema.clone();
+        let orig_group_len = agg.group_expr.len();
+        let new_group_expr: Vec<Expr> = kept_indices
+            .iter()
+            .map(|&i| agg.group_expr[i].clone())
+            .collect();
+        let new_group_len = new_group_expr.len();
+
+        let new_agg = LogicalPlan::Aggregate(Aggregate::try_new(
+            agg.input.clone(),
+            new_group_expr,
+            agg.aggr_expr.clone(),
+        )?);
+
+        // Build a Projection that restores the exact original Aggregate output schema.
+        let mut old_to_new_group: HashMap<usize, usize> = HashMap::new();
+        for (new_pos, &old_idx) in kept_indices.iter().enumerate() {
+            old_to_new_group.insert(old_idx, new_pos);
+        }
+        for (old_idx, rep_new_pos) in dropped_to_rep {
+            old_to_new_group.insert(old_idx, rep_new_pos);
+        }
+
+        let mut proj_exprs = Vec::with_capacity(orig_schema.fields().len());
+        for i in 0..orig_schema.fields().len() {
+            let (orig_q, orig_f) = orig_schema.qualified_field(i);
+            let new_idx = if i < orig_group_len {
+                old_to_new_group[&i]
+            } else {
+                new_group_len + (i - orig_group_len)
+            };
+            let (new_q, new_f) = new_agg.schema().qualified_field(new_idx);
+            let col_expr = Expr::Column(Column::new(new_q.cloned(), new_f.name()));
+            let expr = if new_q == orig_q && new_f.name() == orig_f.name() {
+                col_expr
+            } else {
+                col_expr.alias_qualified(orig_q.cloned(), orig_f.name())
+            };
+            proj_exprs.push(expr);
+        }
+
+        let projected = LogicalPlan::Projection(Projection::try_new_with_schema(
+            proj_exprs,
+            Arc::new(new_agg),
+            orig_schema,
+        )?);
+        Ok(Transformed::yes(projected))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1065,6 +1335,95 @@ mod post_rewrite_tests {
         assert!(
             proj_positions.iter().any(|&p| p < filter_pos) && filter_pos < remote_pos,
             "expected Filter pushed below view Projection and above RemoteTableExtension, got:\n{plan_str}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod distinct_and_groupby_tests {
+    use crate::tables::{Table, produce_optimized_plan};
+    use crate::{ArroyoSchemaProvider, parse_sql};
+    use datafusion::logical_expr::LogicalPlan;
+
+    fn optimize_sql(ddl_and_query: &str) -> LogicalPlan {
+        let mut provider = ArroyoSchemaProvider::new();
+        let stmts = parse_sql(ddl_and_query).unwrap();
+        let mut last = None;
+        for stmt in stmts {
+            if let Some(table) = Table::try_from_statement(&stmt, &provider).unwrap() {
+                provider.insert_table(table);
+            } else {
+                last = Some(produce_optimized_plan(&stmt, &provider).unwrap());
+            }
+        }
+        last.expect("expected a query statement")
+    }
+
+    #[test]
+    fn test_eliminate_redundant_distinct_over_aggregate() {
+        let sql = r#"
+        CREATE TABLE events (
+            k BIGINT NOT NULL,
+            v BIGINT
+        ) WITH (
+            connector = 'kafka',
+            bootstrap_servers = 'localhost:9092',
+            topic = 'events',
+            type = 'source',
+            format = 'json'
+        );
+
+        SELECT DISTINCT k, w, c FROM (
+            SELECT k, tumble(INTERVAL '1 minute') AS w, COUNT(*) AS c
+            FROM events
+            GROUP BY k, tumble(INTERVAL '1 minute')
+        );
+        "#;
+
+        let plan = optimize_sql(sql);
+        let plan_str = format!("{}", plan.display_indent());
+        let agg_count = plan_str.matches("Aggregate:").count();
+        assert_eq!(
+            agg_count, 1,
+            "expected redundant DISTINCT to be eliminated leaving 1 Aggregate, got:\n{plan_str}"
+        );
+    }
+
+    #[test]
+    fn test_minimize_group_by_via_equijoin() {
+        let sql = r#"
+        CREATE TABLE a (
+            k BIGINT NOT NULL,
+            v1 BIGINT
+        ) WITH (
+            connector = 'kafka',
+            bootstrap_servers = 'localhost:9092',
+            topic = 'a',
+            type = 'source',
+            format = 'json'
+        );
+
+        CREATE TABLE b (
+            k BIGINT NOT NULL,
+            v2 BIGINT
+        ) WITH (
+            connector = 'kafka',
+            bootstrap_servers = 'localhost:9092',
+            topic = 'b',
+            type = 'source',
+            format = 'json'
+        );
+
+        SELECT a.k, b.k, COUNT(*)
+        FROM a JOIN b ON a.k = b.k
+        GROUP BY a.k, b.k;
+        "#;
+
+        let plan = optimize_sql(sql);
+        let plan_str = format!("{}", plan.display_indent());
+        assert!(
+            plan_str.contains("groupBy=[[a.k]]") && !plan_str.contains("groupBy=[[a.k, b.k]]"),
+            "expected b.k minimized out of GROUP BY, got:\n{plan_str}"
         );
     }
 }
