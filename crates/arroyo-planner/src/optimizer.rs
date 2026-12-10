@@ -2333,6 +2333,89 @@ pub(crate) fn fuse_multi_sink_window_aggregates(plans: &mut [LogicalPlan]) -> Re
     Ok(())
 }
 
+/// Static Non-Deterministic Update (NDU) hazard analyzer
+/// (`CypherLean/Materialize/NduStateLayout.lean` `checkNduSafe`).
+///
+/// Detects non-deterministic functions (`now`, `random`, `rand`, `uuid`,
+/// `current_timestamp`, `current_date`, `current_time`, `proctime`) evaluated in
+/// filters, projections, or aggregate group keys over updating changelog streams
+/// (inputs carrying `_updating_meta`), where re-evaluation during retractions can
+/// diverge from the original insert.
+pub(crate) fn detect_ndu_hazards(plan: &LogicalPlan) -> Vec<String> {
+    let mut hazards = Vec::new();
+    let _ = plan.apply(|node| {
+        match node {
+            LogicalPlan::Filter(f)
+                if f.input
+                    .schema()
+                    .has_column_with_unqualified_name(arroyo_rpc::UPDATING_META_FIELD) =>
+            {
+                for fn_name in find_nondet_fns(&f.predicate) {
+                    hazards.push(format!(
+                        "non-deterministic function '{fn_name}' in Filter over updating stream"
+                    ));
+                }
+            }
+            LogicalPlan::Projection(p)
+                if p.input
+                    .schema()
+                    .has_column_with_unqualified_name(arroyo_rpc::UPDATING_META_FIELD) =>
+            {
+                for expr in &p.expr {
+                    for fn_name in find_nondet_fns(expr) {
+                        hazards.push(format!(
+                            "non-deterministic function '{fn_name}' in Projection over updating stream"
+                        ));
+                    }
+                }
+            }
+            LogicalPlan::Aggregate(a)
+                if a.input
+                    .schema()
+                    .has_column_with_unqualified_name(arroyo_rpc::UPDATING_META_FIELD) =>
+            {
+                for expr in &a.group_expr {
+                    for fn_name in find_nondet_fns(expr) {
+                        hazards.push(format!(
+                            "non-deterministic function '{fn_name}' in GROUP BY over updating stream"
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    hazards
+}
+
+fn is_nondet_fn_name(name: &str) -> bool {
+    matches!(
+        name.to_lowercase().as_str(),
+        "rand"
+            | "random"
+            | "now"
+            | "current_timestamp"
+            | "current_date"
+            | "current_time"
+            | "proctime"
+            | "uuid"
+    )
+}
+
+fn find_nondet_fns(expr: &Expr) -> Vec<String> {
+    let mut found = Vec::new();
+    let _ = expr.apply(|e| {
+        if let Expr::ScalarFunction(sf) = e
+            && is_nondet_fn_name(sf.func.name())
+        {
+            found.push(sf.func.name().to_string());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3111,5 +3194,78 @@ mod split_distinct_tests {
             tumble_ops, 2,
             "expected windowed COUNT(DISTINCT) to split into dedup stage + count stage"
         );
+    }
+}
+
+#[cfg(test)]
+mod ndu_tests {
+    use super::detect_ndu_hazards;
+    use crate::tables::{Insert, Table};
+    use crate::{ArroyoSchemaProvider, parse_sql, rewrite_plan};
+
+    fn plan_hazards(sql: &str) -> Vec<String> {
+        let mut provider = ArroyoSchemaProvider::new();
+        let stmts = parse_sql(sql).unwrap();
+        let mut final_plan = None;
+        for stmt in stmts {
+            if let Some(table) = Table::try_from_statement(&stmt, &provider).unwrap() {
+                provider.insert_table(table);
+            } else {
+                let insert = Insert::try_from_statement(&stmt, &mut provider).unwrap();
+                let lp = match insert {
+                    Insert::Anonymous { logical_plan } => logical_plan,
+                    Insert::InsertQuery { logical_plan, .. } => logical_plan,
+                };
+                final_plan = Some(rewrite_plan(lp, &provider).unwrap());
+            }
+        }
+        detect_ndu_hazards(&final_plan.unwrap())
+    }
+
+    #[test]
+    fn test_detects_nondet_filter_over_updating_stream() {
+        let sql = r#"
+        CREATE TABLE cdc_orders (
+            id BIGINT NOT NULL PRIMARY KEY,
+            amount DOUBLE NOT NULL
+        ) WITH (
+            connector = 'kafka',
+            bootstrap_servers = 'localhost:9092',
+            topic = 'cdc_orders',
+            type = 'source',
+            format = 'debezium_json'
+        );
+
+        SELECT id, SUM(amount)
+        FROM cdc_orders
+        WHERE amount > random()
+        GROUP BY id;
+        "#;
+
+        let hazards = plan_hazards(sql);
+        assert!(
+            hazards.iter().any(|h| h.contains("random") && h.contains("Filter")),
+            "expected NDU hazard for random() in Filter over updating stream, got: {hazards:?}"
+        );
+    }
+
+    #[test]
+    fn test_no_ndu_hazard_for_append_only_or_deterministic_updating() {
+        let sql = r#"
+        CREATE TABLE events (
+            id BIGINT NOT NULL,
+            amount DOUBLE NOT NULL
+        ) WITH (
+            connector = 'kafka',
+            bootstrap_servers = 'localhost:9092',
+            topic = 'events',
+            type = 'source',
+            format = 'json'
+        );
+
+        SELECT id, amount FROM events WHERE amount > random();
+        "#;
+
+        assert!(plan_hazards(sql).is_empty());
     }
 }

@@ -756,6 +756,10 @@ pub fn rewrite_plan(
     let rewritten_plan = optimizer::post_rewrite_pushdown_filters(rewritten_plan)?;
     let rewritten_plan = optimizer::push_window_top_n_fetch(rewritten_plan)?;
 
+    for hazard in optimizer::detect_ndu_hazards(&rewritten_plan) {
+        warn!("Non-deterministic update (NDU) hazard: {hazard}");
+    }
+
     // check for window functions
     rewritten_plan.visit_with_subqueries(&mut TimeWindowUdfChecker {})?;
 
