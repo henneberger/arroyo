@@ -67,7 +67,7 @@ use crate::extension::projection::ProjectionExtension;
 use crate::udafs::EmptyUdaf;
 use arroyo_connectors::connectors;
 use arroyo_datastream::logical::LogicalProgram;
-use arroyo_datastream::optimizers::ChainingOptimizer;
+use arroyo_datastream::optimizers::{ChainingOptimizer, CommonSubplanOptimizer};
 use arroyo_operator::connector::Connection;
 use arroyo_rpc::api_types::pipelines::{SqlDiagnostic, SqlLocation, SqlSpan};
 use arroyo_rpc::config::{PipelineCompilerConfigs, config as global_config};
@@ -1035,6 +1035,8 @@ pub async fn parse_and_get_arrow_program(
             python_udfs: schema_provider.python_udfs.clone(),
         },
     );
+
+    program.optimize(&CommonSubplanOptimizer {});
 
     if config.compiler.chaining.enabled {
         program.optimize(&ChainingOptimizer {});

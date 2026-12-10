@@ -232,3 +232,66 @@ async fn test_non_redundant_shuffle_preserved_when_partition_narrowed() {
     // Upstream is partitioned by (region, tag), downstream needs (region): MUST still shuffle.
     assert_eq!(shuffle_routing_keys(sql).await.len(), 2);
 }
+
+#[test(tokio::test)]
+async fn test_common_subplan_cse_merges_shared_window_aggregate_across_sinks() {
+    let sql = r#"
+    CREATE TABLE events (
+        k BIGINT NOT NULL,
+        v BIGINT NOT NULL
+    ) WITH (
+        connector = 'kafka',
+        bootstrap_servers = 'localhost:9092',
+        topic = 'events',
+        type = 'source',
+        format = 'json'
+    );
+
+    CREATE TABLE sink_a (
+        k BIGINT NOT NULL,
+        cnt BIGINT NOT NULL
+    ) WITH (
+        connector = 'kafka',
+        bootstrap_servers = 'localhost:9092',
+        topic = 'sink_a',
+        type = 'sink',
+        format = 'json'
+    );
+
+    CREATE TABLE sink_b (
+        k BIGINT NOT NULL,
+        cnt BIGINT NOT NULL
+    ) WITH (
+        connector = 'kafka',
+        bootstrap_servers = 'localhost:9092',
+        topic = 'sink_b',
+        type = 'sink',
+        format = 'json'
+    );
+
+    INSERT INTO sink_a
+    SELECT k, COUNT(*) AS cnt FROM events GROUP BY k, tumble(INTERVAL '1 minute');
+
+    INSERT INTO sink_b
+    SELECT k, COUNT(*) AS cnt FROM events GROUP BY k, tumble(INTERVAL '1 minute');
+    "#;
+
+    let compiled = parse_and_get_program(sql, ArroyoSchemaProvider::new(), SqlConfig::default())
+        .await
+        .unwrap();
+
+    let agg_count = compiled
+        .program
+        .graph
+        .node_weights()
+        .flat_map(|n| n.operator_chain.iter())
+        .filter(|(op, _)| {
+            op.operator_name == arroyo_datastream::logical::OperatorName::TumblingWindowAggregate
+        })
+        .count();
+
+    assert_eq!(
+        agg_count, 1,
+        "expected identical windowed aggregates feeding two sinks to be merged into 1"
+    );
+}
