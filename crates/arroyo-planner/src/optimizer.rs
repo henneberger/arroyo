@@ -3,9 +3,10 @@ use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchemaRef, JoinType, Result, ScalarValue};
+use datafusion::functions_aggregate::expr_fn::{max, min, sum};
 use datafusion::logical_expr::{
-    Aggregate, BinaryExpr, Case, Distinct, Expr, ExprSchemable, Filter, LogicalPlan, Operator,
-    Projection, Volatility, lit,
+    Aggregate, BinaryExpr, Case, Distinct, Expr, ExprSchemable, Filter, Join, LogicalPlan,
+    Operator, Projection, Volatility, lit,
 };
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
@@ -1059,6 +1060,300 @@ impl OptimizerRule for MinimizeGroupByViaEqualities {
     }
 }
 
+/// Pre-aggregation pushdown before PK-unique `LookupJoin` (`CypherLean/Materialize/StreamStatOpt.lean`
+/// `aggBeforePkLookup_eq`).
+///
+/// Rewrites a windowed `Aggregate` over an `Inner`/`Left` `LookupJoin` (whose aggregates are
+/// algebraic `COUNT`/`SUM`/`MIN`/`MAX` over left-stream columns) into:
+///   1. A pre-aggregation (`GROUP BY left_join_key, window, ...`) on the left stream *before*
+///      the `LookupJoin`, collapsing duplicate lookup keys per window into a single external lookup.
+///   2. The `LookupJoin` on the pre-aggregated stream.
+///   3. A rollup `Aggregate` (`SUM` of `COUNT`/`SUM`, `MIN` of `MIN`, `MAX` of `MAX`) after the join.
+#[derive(Debug)]
+pub struct PushPreAggBelowLookupJoin {
+    /// Lookup table names mapped to their primary key column names.
+    lookup_pks: HashMap<UniCase<String>, HashSet<String>>,
+}
+
+impl PushPreAggBelowLookupJoin {
+    pub fn new(schema_provider: &ArroyoSchemaProvider) -> Self {
+        let mut lookup_pks = HashMap::new();
+        for (name, table) in schema_provider.tables() {
+            if let Table::LookupTable(ct) = table {
+                lookup_pks.insert(
+                    name.clone(),
+                    ct.primary_keys.iter().cloned().collect(),
+                );
+            }
+        }
+        Self { lookup_pks }
+    }
+
+    fn find_lookup_table_pks(&self, plan: &LogicalPlan) -> Option<&HashSet<String>> {
+        match plan {
+            LogicalPlan::TableScan(ts) => {
+                self.lookup_pks.get(&UniCase::new(ts.table_name.table().to_string()))
+            }
+            LogicalPlan::SubqueryAlias(sa) => self.find_lookup_table_pks(&sa.input),
+            LogicalPlan::Filter(f) => self.find_lookup_table_pks(&f.input),
+            _ => None,
+        }
+    }
+}
+
+fn is_window_tumble_or_hop(expr: &Expr) -> bool {
+    match expr {
+        Expr::Alias(a) => is_window_tumble_or_hop(&a.expr),
+        Expr::ScalarFunction(sf) => matches!(sf.func.name(), "tumble" | "hop"),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RollupKind {
+    Sum,
+    Min,
+    Max,
+}
+
+fn classify_decomposable_agg(expr: &Expr, left_schema: &DFSchemaRef) -> Option<RollupKind> {
+    let inner = match expr {
+        Expr::Alias(a) => a.expr.as_ref(),
+        other => other,
+    };
+    let Expr::AggregateFunction(af) = inner else {
+        return None;
+    };
+    if af.params.distinct || af.params.filter.is_some() || !af.params.order_by.is_empty() {
+        return None;
+    }
+    // Every column referenced in the aggregate arguments must belong to the left stream.
+    for arg in &af.params.args {
+        for col in arg.column_refs() {
+            if left_schema.qualified_field_from_column(col).is_err() {
+                return None;
+            }
+        }
+    }
+    match af.func.name().to_lowercase().as_str() {
+        "count" | "sum" => Some(RollupKind::Sum),
+        "min" => Some(RollupKind::Min),
+        "max" => Some(RollupKind::Max),
+        _ => None,
+    }
+}
+
+impl OptimizerRule for PushPreAggBelowLookupJoin {
+    fn name(&self) -> &str {
+        "arroyo_push_pre_agg_below_lookup_join"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
+    }
+
+    fn supports_rewrite(&self) -> bool {
+        true
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        _config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        if self.lookup_pks.is_empty() {
+            return Ok(Transformed::no(plan));
+        }
+
+        let LogicalPlan::Aggregate(agg) = plan else {
+            return Ok(Transformed::no(plan));
+        };
+        let LogicalPlan::Join(join) = agg.input.as_ref() else {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+        };
+
+        // Avoid re-applying if the left side is already pre-aggregated.
+        if matches!(join.left.as_ref(), LogicalPlan::Aggregate(_)) {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+        }
+
+        // Only Inner or Left equijoin on LookupTable primary keys, with no extra join filter.
+        if !matches!(join.join_type, JoinType::Inner | JoinType::Left)
+            || join.filter.is_some()
+            || join.on.is_empty()
+        {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+        }
+
+        let Some(pks) = self.find_lookup_table_pks(&join.right) else {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+        };
+        if pks.is_empty() {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+        }
+
+        // Verify every right-side equijoin expression is a PK column of the lookup table
+        // and every left-side equijoin expression is a simple column from join.left.
+        let mut left_key_cols: Vec<Column> = Vec::new();
+        for (l_expr, r_expr) in &join.on {
+            let (Expr::Column(lc), Expr::Column(rc)) = (l_expr, r_expr) else {
+                return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+            };
+            if !pks.contains(&rc.name) {
+                return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+            }
+            if join.left.schema().qualified_field_from_column(lc).is_err() {
+                return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+            }
+            left_key_cols.push(lc.clone());
+        }
+
+        // Require a tumbling or hopping window in group_expr (nested updating aggregates
+        // are not supported by Arroyo).
+        let window_indices: Vec<usize> = agg
+            .group_expr
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| is_window_tumble_or_hop(e).then_some(i))
+            .collect();
+        if window_indices.len() != 1 {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+        }
+        let window_idx = window_indices[0];
+        let window_expr = agg.group_expr[window_idx].clone();
+
+        // Check all aggr_exprs are decomposable aggregates over left-stream columns only.
+        if agg.aggr_expr.is_empty() {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+        }
+        let mut rollup_kinds = Vec::with_capacity(agg.aggr_expr.len());
+        for ae in &agg.aggr_expr {
+            let Some(kind) = classify_decomposable_agg(ae, join.left.schema()) else {
+                return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+            };
+            rollup_kinds.push(kind);
+        }
+
+        // Every non-window group_expr must reference either only left columns or only right columns.
+        let mut extra_left_cols: Vec<Column> = Vec::new();
+        for (i, ge) in agg.group_expr.iter().enumerate() {
+            if i == window_idx {
+                continue;
+            }
+            let refs = ge.column_refs();
+            let all_left = refs
+                .iter()
+                .all(|c| join.left.schema().qualified_field_from_column(c).is_ok());
+            let all_right = refs
+                .iter()
+                .all(|c| join.right.schema().qualified_field_from_column(c).is_ok());
+            if !all_left && !all_right {
+                return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+            }
+            if all_left {
+                for c in refs {
+                    if !left_key_cols.contains(c) && !extra_left_cols.contains(c) {
+                        extra_left_cols.push(c.clone());
+                    }
+                }
+            }
+        }
+
+        // Build pre-aggregation on join.left:
+        // group_expr = [left_key_cols..., extra_left_cols..., window_expr]
+        let mut pre_group_expr: Vec<Expr> = Vec::new();
+        for c in &left_key_cols {
+            let e = Expr::Column(c.clone());
+            if !pre_group_expr.contains(&e) {
+                pre_group_expr.push(e);
+            }
+        }
+        for c in &extra_left_cols {
+            let e = Expr::Column(c.clone());
+            if !pre_group_expr.contains(&e) {
+                pre_group_expr.push(e);
+            }
+        }
+        pre_group_expr.push(window_expr);
+
+        let pre_agg_expr: Vec<Expr> = agg
+            .aggr_expr
+            .iter()
+            .enumerate()
+            .map(|(i, e)| e.clone().unalias().alias(format!("__pre_agg_{i}")))
+            .collect();
+
+        let pre_agg = LogicalPlan::Aggregate(Aggregate::try_new(
+            join.left.clone(),
+            pre_group_expr,
+            pre_agg_expr,
+        )?);
+
+        // Rebuild the LookupJoin with `pre_agg` as the left input.
+        let new_join = LogicalPlan::Join(Join::try_new(
+            Arc::new(pre_agg),
+            join.right.clone(),
+            join.on.clone(),
+            None,
+            join.join_type,
+            join.join_constraint,
+            join.null_equality,
+            join.null_aware,
+        )?);
+
+        // Build rollup aggregates over the `__pre_agg_i` columns.
+        let rollup_aggr_expr: Vec<Expr> = agg
+            .aggr_expr
+            .iter()
+            .zip(rollup_kinds.iter())
+            .enumerate()
+            .map(|(i, (orig_expr, kind))| {
+                let pre_col = Expr::Column(Column::new_unqualified(format!("__pre_agg_{i}")));
+                let rolled = match kind {
+                    RollupKind::Sum => sum(pre_col),
+                    RollupKind::Min => min(pre_col),
+                    RollupKind::Max => max(pre_col),
+                };
+                let orig_name = orig_expr
+                    .name_for_alias()
+                    .unwrap_or_else(|_| format!("__agg_{i}"));
+                rolled.alias(orig_name)
+            })
+            .collect();
+
+        let new_agg = LogicalPlan::Aggregate(Aggregate::try_new(
+            Arc::new(new_join),
+            agg.group_expr.clone(),
+            rollup_aggr_expr,
+        )?);
+
+        // If the schema names/qualifiers differ from the original Aggregate, restore them.
+        if new_agg.schema() == &agg.schema {
+            Ok(Transformed::yes(new_agg))
+        } else {
+            let proj_exprs: Vec<Expr> = new_agg
+                .schema()
+                .iter()
+                .zip(agg.schema.iter())
+                .map(|((nq, nf), (oq, of))| {
+                    let c = Expr::Column(Column::new(nq.cloned(), nf.name()));
+                    if nq == oq && nf.name() == of.name() {
+                        c
+                    } else {
+                        c.alias_qualified(oq.cloned(), of.name())
+                    }
+                })
+                .collect();
+            let projected = LogicalPlan::Projection(Projection::try_new_with_schema(
+                proj_exprs,
+                Arc::new(new_agg),
+                agg.schema.clone(),
+            )?);
+            Ok(Transformed::yes(projected))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1424,6 +1719,68 @@ mod distinct_and_groupby_tests {
         assert!(
             plan_str.contains("groupBy=[[a.k]]") && !plan_str.contains("groupBy=[[a.k, b.k]]"),
             "expected b.k minimized out of GROUP BY, got:\n{plan_str}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod lookup_preagg_tests {
+    use crate::{ArroyoSchemaProvider, SqlConfig, parse_and_get_program};
+    use arroyo_datastream::logical::OperatorName;
+
+    #[tokio::test]
+    async fn test_pre_agg_pushed_below_lookup_join() {
+        let sql = r#"
+        CREATE TABLE events (
+            customer_id TEXT NOT NULL,
+            amount BIGINT NOT NULL
+        ) WITH (
+            connector = 'kafka',
+            bootstrap_servers = 'localhost:9092',
+            topic = 'events',
+            type = 'source',
+            format = 'json'
+        );
+
+        CREATE TEMPORARY TABLE customers (
+            customer_id TEXT METADATA FROM 'key' PRIMARY KEY,
+            plan TEXT
+        ) WITH (
+            connector = 'redis',
+            address = 'redis://localhost:6379',
+            format = 'json',
+            'lookup.cache.max_bytes' = 1000000,
+            'lookup.cache.ttl' = interval '5' second
+        );
+
+        SELECT c.plan, COUNT(*) AS cnt, SUM(e.amount) AS total
+        FROM events e
+        JOIN customers c ON e.customer_id = c.customer_id
+        GROUP BY c.plan, tumble(INTERVAL '1 minute');
+        "#;
+
+        let compiled = parse_and_get_program(sql, ArroyoSchemaProvider::new(), SqlConfig::default())
+            .await
+            .unwrap();
+
+        let graph = &compiled.program.graph;
+        let mut tumble_agg_count = 0;
+        let mut lookup_join_nodes = Vec::new();
+        for idx in graph.node_indices() {
+            let node = &graph[idx];
+            for (op, _) in node.operator_chain.iter() {
+                if op.operator_name == OperatorName::TumblingWindowAggregate {
+                    tumble_agg_count += 1;
+                }
+                if op.operator_name == OperatorName::LookupJoin {
+                    lookup_join_nodes.push(idx);
+                }
+            }
+        }
+        assert_eq!(lookup_join_nodes.len(), 1, "expected 1 LookupJoin operator");
+        assert_eq!(
+            tumble_agg_count, 2,
+            "expected pre-agg TumblingWindowAggregate before LookupJoin + rollup InstantWindow after"
         );
     }
 }
