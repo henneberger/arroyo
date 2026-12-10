@@ -295,3 +295,46 @@ async fn test_common_subplan_cse_merges_shared_window_aggregate_across_sinks() {
         "expected identical windowed aggregates feeding two sinks to be merged into 1"
     );
 }
+
+#[test(tokio::test)]
+async fn test_two_phase_local_global_for_global_tumbling_window() {
+    let sql = r#"
+    CREATE TABLE events (
+        v BIGINT NOT NULL
+    ) WITH (
+        connector = 'kafka',
+        bootstrap_servers = 'localhost:9092',
+        topic = 'events',
+        type = 'source',
+        format = 'json'
+    );
+
+    SELECT COUNT(*) AS cnt, SUM(v) AS total, tumble(INTERVAL '1 minute') AS w
+    FROM events
+    GROUP BY w;
+    "#;
+
+    let compiled = parse_and_get_program(sql, ArroyoSchemaProvider::new(), SqlConfig::default())
+        .await
+        .unwrap();
+
+    let tumble_ops = compiled
+        .program
+        .graph
+        .node_weights()
+        .flat_map(|n| n.operator_chain.iter())
+        .filter(|(op, _)| {
+            op.operator_name == arroyo_datastream::logical::OperatorName::TumblingWindowAggregate
+        })
+        .count();
+
+    assert_eq!(
+        tumble_ops, 2,
+        "expected local pre-shuffle TumblingWindowAggregate + global InstantWindow rollup"
+    );
+    assert_eq!(
+        shuffle_routing_keys(sql).await.len(),
+        1,
+        "expected only 1 Shuffle edge (between local and global stages)"
+    );
+}

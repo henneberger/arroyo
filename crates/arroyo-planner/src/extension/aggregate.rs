@@ -47,15 +47,34 @@ pub(crate) struct AggregateExtension {
     pub(crate) schema: DFSchemaRef,
     pub(crate) key_fields: Vec<usize>,
     pub(crate) final_calculation: LogicalPlan,
+    /// When true, runs as a pre-shuffle local partial aggregate over a `Forward` edge.
+    pub(crate) is_local: bool,
 }
 
-multifield_partial_ord!(AggregateExtension, aggregate, key_fields, final_calculation);
+multifield_partial_ord!(AggregateExtension, aggregate, key_fields, final_calculation, is_local);
 
 impl AggregateExtension {
     pub fn new(
         window_behavior: WindowBehavior,
         aggregate: LogicalPlan,
         key_fields: Vec<usize>,
+    ) -> Self {
+        Self::new_with_local(window_behavior, aggregate, key_fields, false)
+    }
+
+    pub fn new_local(
+        window_behavior: WindowBehavior,
+        aggregate: LogicalPlan,
+        key_fields: Vec<usize>,
+    ) -> Self {
+        Self::new_with_local(window_behavior, aggregate, key_fields, true)
+    }
+
+    fn new_with_local(
+        window_behavior: WindowBehavior,
+        aggregate: LogicalPlan,
+        key_fields: Vec<usize>,
+        is_local: bool,
     ) -> Self {
         let final_calculation =
             Self::final_projection(&aggregate, window_behavior.clone()).unwrap();
@@ -66,6 +85,7 @@ impl AggregateExtension {
             schema: final_calculation.schema().clone(),
             key_fields,
             final_calculation,
+            is_local,
         }
     }
 
@@ -484,10 +504,11 @@ impl UserDefinedLogicalNodeCore for AggregateExtension {
             return internal_err!("input size inconsistent");
         }
 
-        Ok(Self::new(
+        Ok(Self::new_with_local(
             self.window_behavior.clone(),
             inputs[0].clone(),
             self.key_fields.clone(),
+            self.is_local,
         ))
     }
 }
@@ -545,7 +566,12 @@ impl ArroyoExtension for AggregateExtension {
                 .instant_window_config(planner, index, input_df_schema, false)
                 .map_err(|e| e.context("instant window"))?,
         };
-        let edge = LogicalEdge::project_all(LogicalEdgeType::Shuffle, (*input_schema).clone());
+        let edge_type = if self.is_local {
+            LogicalEdgeType::Forward
+        } else {
+            LogicalEdgeType::Shuffle
+        };
+        let edge = LogicalEdge::project_all(edge_type, (*input_schema).clone());
         Ok(NodeWithIncomingEdges {
             node: logical_node,
             edges: vec![edge],

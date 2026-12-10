@@ -9,7 +9,7 @@ use crate::{
 use arroyo_rpc::TIMESTAMP_FIELD;
 use datafusion::common::tree_node::{Transformed, TreeNodeRewriter};
 use datafusion::common::{DFSchema, DataFusionError, Result, not_impl_err, plan_err};
-use datafusion::functions_aggregate::expr_fn::max;
+use datafusion::functions_aggregate::expr_fn::{max, min, sum};
 use datafusion::logical_expr;
 use datafusion::logical_expr::{Aggregate, Expr, Extension, LogicalPlan};
 use datafusion::prelude::col;
@@ -276,9 +276,87 @@ impl TreeNodeRewriter for AggregateRewriter<'_> {
         let rewritten_aggregate = Aggregate::try_new_with_schema(
             Arc::new(key_plan),
             group_expr,
-            aggr_expr,
-            internal_schema,
+            aggr_expr.clone(),
+            internal_schema.clone(),
         )?;
+
+        // Two-phase local-global aggregation for global tumbling windows
+        // (`CypherLean/Optimize/AggTwoPhase.lean`, `StreamTraits.localGlobalRollup_sound`):
+        // When grouping solely by a tumbling window with decomposable algebraic aggregates
+        // (COUNT/SUM/MIN/MAX), run a local pre-shuffle partial TumblingWindowAggregate over a
+        // Forward edge on each subtask before shuffling 1 partial row per subtask per window
+        // into the global InstantWindow rollup.
+        if let WindowBehavior::FromOperator {
+            window: arroyo_datastream::WindowType::Tumbling { .. },
+            ref window_field,
+            window_index: 0,
+            is_nested: false,
+        } = window_behavior
+            && key_count == 0
+            && !aggr_expr.is_empty()
+            && let Some(rollup_kinds) = classify_local_global_aggs(&aggr_expr)
+        {
+            let local_ext = AggregateExtension::new_local(
+                window_behavior.clone(),
+                LogicalPlan::Aggregate(rewritten_aggregate),
+                vec![],
+            );
+            let local_plan = Arc::new(LogicalPlan::Extension(Extension {
+                node: Arc::new(local_ext),
+            }));
+
+            let local_fields = fields_with_qualifiers(local_plan.schema());
+            let global_key_proj_exprs: Vec<Expr> = local_fields
+                .iter()
+                .map(|f| Expr::Column(f.qualified_column()))
+                .collect();
+            let global_key_proj = LogicalPlan::Projection(
+                logical_expr::Projection::try_new_with_schema(
+                    global_key_proj_exprs,
+                    local_plan.clone(),
+                    local_plan.schema().clone(),
+                )?,
+            );
+            let global_key_plan = LogicalPlan::Extension(Extension {
+                node: Arc::new(KeyCalculationExtension::new(
+                    global_key_proj,
+                    KeysOrExprs::Keys(vec![]),
+                )),
+            });
+
+            // local_plan schema is [window_field, agg_0, ..., agg_{n-1}, _timestamp]
+            let rollup_aggr_exprs: Vec<Expr> = rollup_kinds
+                .iter()
+                .enumerate()
+                .map(|(i, kind)| {
+                    let local_col = Expr::Column(local_fields[i + 1].qualified_column());
+                    let rolled = match kind {
+                        LocalRollupKind::Sum => sum(local_col),
+                        LocalRollupKind::Min => min(local_col),
+                        LocalRollupKind::Max => max(local_col),
+                    };
+                    rolled.alias(local_fields[i + 1].name())
+                })
+                .collect();
+
+            let global_group_expr = vec![Expr::Column(window_field.qualified_column())];
+            let global_agg = Aggregate::try_new_with_schema(
+                Arc::new(global_key_plan),
+                global_group_expr,
+                rollup_aggr_exprs,
+                schema.clone(),
+            )?;
+            let global_ext = AggregateExtension::new(
+                WindowBehavior::InData,
+                LogicalPlan::Aggregate(global_agg),
+                vec![],
+            );
+            let final_plan = LogicalPlan::Extension(Extension {
+                node: Arc::new(global_ext),
+            });
+            WindowDetectingVisitor::get_window(&final_plan)?;
+            return Ok(Transformed::yes(final_plan));
+        }
 
         let aggregate_extension = AggregateExtension::new(
             window_behavior,
@@ -292,4 +370,35 @@ impl TreeNodeRewriter for AggregateRewriter<'_> {
         WindowDetectingVisitor::get_window(&final_plan)?;
         Ok(Transformed::yes(final_plan))
     }
+}
+
+#[derive(Clone, Copy)]
+enum LocalRollupKind {
+    Sum,
+    Min,
+    Max,
+}
+
+fn classify_local_global_aggs(aggr_exprs: &[Expr]) -> Option<Vec<LocalRollupKind>> {
+    let mut out = Vec::with_capacity(aggr_exprs.len());
+    for expr in aggr_exprs {
+        let inner = match expr {
+            Expr::Alias(a) => a.expr.as_ref(),
+            other => other,
+        };
+        let Expr::AggregateFunction(af) = inner else {
+            return None;
+        };
+        if af.params.distinct || af.params.filter.is_some() || !af.params.order_by.is_empty() {
+            return None;
+        }
+        let kind = match af.func.name().to_lowercase().as_str() {
+            "count" | "sum" => LocalRollupKind::Sum,
+            "min" => LocalRollupKind::Min,
+            "max" => LocalRollupKind::Max,
+            _ => return None,
+        };
+        out.push(kind);
+    }
+    Some(out)
 }
