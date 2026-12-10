@@ -139,3 +139,96 @@ async fn test_filesystem_partition_shuffle_routes_on_partition_key() {
 
     assert_eq!(shuffle_routing_keys(sql).await, vec![vec!["__key_0"]]);
 }
+
+#[test(tokio::test)]
+async fn test_redundant_shuffle_eliminated_for_matching_window_partition() {
+    let sql = r#"
+    CREATE TABLE events (
+        region TEXT NOT NULL,
+        val BIGINT NOT NULL
+    ) WITH (
+        connector = 'kafka',
+        bootstrap_servers = 'localhost:9092',
+        topic = 'events',
+        type = 'source',
+        format = 'json'
+    );
+
+    SELECT * FROM (
+        SELECT *, ROW_NUMBER() OVER (
+            PARTITION BY window, region
+            ORDER BY total DESC
+        ) AS rn
+        FROM (
+            SELECT region, SUM(val) AS total, tumble(INTERVAL '1 minute') AS window
+            FROM events
+            GROUP BY region, window
+        )
+    ) WHERE rn <= 5;
+    "#;
+
+    // Only the initial aggregate shuffle on `region` should remain; the window function
+    // re-shuffle on `region` is eliminated to a Forward edge.
+    assert_eq!(shuffle_routing_keys(sql).await.len(), 1);
+}
+
+#[test(tokio::test)]
+async fn test_redundant_shuffle_eliminated_for_global_window_top_n() {
+    let sql = r#"
+    CREATE TABLE events (
+        val BIGINT NOT NULL
+    ) WITH (
+        connector = 'kafka',
+        bootstrap_servers = 'localhost:9092',
+        topic = 'events',
+        type = 'source',
+        format = 'json'
+    );
+
+    SELECT * FROM (
+        SELECT *, ROW_NUMBER() OVER (
+            PARTITION BY window
+            ORDER BY cnt DESC
+        ) AS rn
+        FROM (
+            SELECT COUNT(*) AS cnt, tumble(INTERVAL '1 minute') AS window
+            FROM events
+            GROUP BY window
+        )
+    ) WHERE rn <= 5;
+    "#;
+
+    // Both operators have empty routing keys (globally co-located), so only 1 shuffle is needed.
+    assert_eq!(shuffle_routing_keys(sql).await.len(), 1);
+}
+
+#[test(tokio::test)]
+async fn test_non_redundant_shuffle_preserved_when_partition_narrowed() {
+    let sql = r#"
+    CREATE TABLE events (
+        region TEXT NOT NULL,
+        tag TEXT NOT NULL
+    ) WITH (
+        connector = 'kafka',
+        bootstrap_servers = 'localhost:9092',
+        topic = 'events',
+        type = 'source',
+        format = 'json'
+    );
+
+    SELECT * FROM (
+        SELECT *, ROW_NUMBER() OVER (
+            PARTITION BY window, region
+            ORDER BY cnt DESC
+        ) AS rn
+        FROM (
+            SELECT region, tag, COUNT(*) AS cnt, tumble(INTERVAL '1 minute') AS window
+            FROM events
+            GROUP BY region, tag, window
+        )
+    ) WHERE rn <= 5;
+    "#;
+
+    // Upstream is partitioned by (region, tag), downstream needs (region): MUST still shuffle.
+    assert_eq!(shuffle_routing_keys(sql).await.len(), 2);
+}

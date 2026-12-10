@@ -4,7 +4,7 @@ use std::thread;
 use std::time::Duration;
 
 use arrow::datatypes::IntervalMonthDayNanoType;
-use arroyo_datastream::logical::{LogicalEdge, LogicalGraph, LogicalNode};
+use arroyo_datastream::logical::{LogicalEdge, LogicalEdgeType, LogicalGraph, LogicalNode};
 use arroyo_rpc::TIMESTAMP_FIELD;
 use arroyo_rpc::df::{ArroyoSchema, ArroyoSchemaRef};
 
@@ -25,10 +25,13 @@ use petgraph::graph::{DiGraph, NodeIndex};
 use tokio::runtime::Builder;
 use tokio::sync::oneshot;
 
+use crate::extension::aggregate::AggregateExtension;
 use crate::extension::debezium::{
     DEBEZIUM_UNROLLING_EXTENSION_NAME, DebeziumUnrollingExtension, TO_DEBEZIUM_EXTENSION_NAME,
 };
-use crate::extension::key_calculation::KeyCalculationExtension;
+use crate::extension::key_calculation::{KeyCalculationExtension, KeysOrExprs};
+use crate::extension::updating_aggregate::UpdatingAggregateExtension;
+use crate::extension::window_fn::WindowFunctionExtension;
 use crate::extension::{ArroyoExtension, NodeWithIncomingEdges};
 use crate::physical::{
     ArroyoMemExec, ArroyoPhysicalExtensionCodec, DebeziumUnrollingExec, DecodingContext,
@@ -48,6 +51,10 @@ pub(crate) struct PlanToGraphVisitor<'a> {
     graph: DiGraph<LogicalNode, LogicalEdge>,
     output_schemas: HashMap<NodeIndex, ArroyoSchemaRef>,
     named_nodes: HashMap<NamedNode, NodeIndex>,
+    /// Partitioning key column names guaranteed on each node's output (`InterestingOrders` trait).
+    partition_keys: HashMap<NodeIndex, Vec<String>>,
+    /// Source column names extracted as routing keys by each `KeyCalculationExtension` node.
+    computed_key_cols: HashMap<NodeIndex, Vec<String>>,
     // each node that needs to know its inputs should push an empty vec in pre_visit.
     // In post_visit each node should clean up its vec and push its index to the last vec, if present.
     traversal: Vec<Vec<NodeIndex>>,
@@ -64,6 +71,8 @@ impl<'a> PlanToGraphVisitor<'a> {
             graph: Default::default(),
             output_schemas: Default::default(),
             named_nodes: Default::default(),
+            partition_keys: Default::default(),
+            computed_key_cols: Default::default(),
             traversal: vec![],
             planner: Planner::new(schema_provider, session_state, sql_config),
         }
@@ -317,6 +326,7 @@ impl PlanToGraphVisitor<'_> {
     pub fn build_extension(
         &mut self,
         input_nodes: Vec<NodeIndex>,
+        udln: &dyn UserDefinedLogicalNode,
         extension: &dyn ArroyoExtension,
     ) -> Result<()> {
         if let Some(node_name) = extension.node_name()
@@ -340,23 +350,114 @@ impl PlanToGraphVisitor<'_> {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let NodeWithIncomingEdges { node, edges } =
+        let NodeWithIncomingEdges { node, mut edges } =
             extension.plan_node(&self.planner, self.graph.node_count(), input_schemas)?;
+
+        // Redundant shuffle elimination (`CypherLean/Optimize/InterestingOrders.lean`):
+        // If a keyed operator's incoming Shuffle edge routes on keys `d` and the upstream
+        // stream is already partitioned by `u` where `u ⊆ d` (or both are globally co-located
+        // with empty keys), replace the Shuffle edge with Forward.
+        let is_keyed_shuffle_op = udln.as_any().is::<AggregateExtension>()
+            || udln.as_any().is::<UpdatingAggregateExtension>()
+            || udln.as_any().is::<WindowFunctionExtension>();
+        let mut new_partition_keys: Option<Vec<String>> = None;
+
+        if is_keyed_shuffle_op
+            && input_nodes.len() == 1
+            && edges.len() == 1
+            && edges[0].edge_type == LogicalEdgeType::Shuffle
+        {
+            let src = input_nodes[0];
+            if let Some(down_keys) = self.computed_key_cols.get(&src).cloned() {
+                if let Some(up_keys) = self.partition_keys.get(&src) {
+                    let redundant = (up_keys.is_empty() && down_keys.is_empty())
+                        || (!up_keys.is_empty()
+                            && up_keys.iter().all(|k| down_keys.contains(k)));
+                    if redundant {
+                        edges[0].edge_type = LogicalEdgeType::Forward;
+                    }
+                }
+                new_partition_keys = Some(down_keys);
+            }
+        }
 
         let node_index = self.graph.add_node(node);
         self.add_index_to_traversal(node_index);
 
-        for (source, edge) in input_nodes.into_iter().zip(edges) {
+        for (source, edge) in input_nodes.iter().copied().zip(edges.iter().cloned()) {
             self.graph.add_edge(source, node_index, edge);
         }
 
-        self.output_schemas
-            .insert(node_index, extension.output_schema().into());
+        let output_schema: ArroyoSchemaRef = extension.output_schema().into();
+
+        // Track computed routing key column names for KeyCalculationExtension and propagate
+        // partitioning traits through key-preserving Forward edges.
+        if let Some(key_ext) = udln.as_any().downcast_ref::<KeyCalculationExtension>() {
+            if let Some(key_cols) = extract_key_calc_column_names(key_ext) {
+                self.computed_key_cols.insert(node_index, key_cols);
+            }
+            if input_nodes.len() == 1
+                && let Some(up_keys) = self.partition_keys.get(&input_nodes[0]).cloned()
+                && schema_contains_all_columns(&output_schema, &up_keys)
+            {
+                self.partition_keys.insert(node_index, up_keys);
+            }
+        } else if let Some(keys) = new_partition_keys {
+            if schema_contains_all_columns(&output_schema, &keys) {
+                self.partition_keys.insert(node_index, keys);
+            }
+        } else if input_nodes.len() == 1
+            && edges.len() == 1
+            && edges[0].edge_type == LogicalEdgeType::Forward
+            && let Some(up_keys) = self.partition_keys.get(&input_nodes[0]).cloned()
+            && schema_contains_all_columns(&output_schema, &up_keys)
+        {
+            self.partition_keys.insert(node_index, up_keys);
+        }
+
+        self.output_schemas.insert(node_index, output_schema);
 
         if let Some(node_name) = extension.node_name() {
             self.named_nodes.insert(node_name, node_index);
         }
         Ok(())
+    }
+}
+
+fn schema_contains_all_columns(schema: &ArroyoSchemaRef, cols: &[String]) -> bool {
+    cols.iter()
+        .all(|c| schema.schema.fields().iter().any(|f| f.name() == c))
+}
+
+fn extract_key_calc_column_names(key_ext: &KeyCalculationExtension) -> Option<Vec<String>> {
+    match &key_ext.keys {
+        KeysOrExprs::Keys(indices) => {
+            if indices.is_empty() {
+                return Some(vec![]);
+            }
+            let LogicalPlan::Projection(proj) = &key_ext.input else {
+                return None;
+            };
+            let mut cols = Vec::with_capacity(indices.len());
+            for &idx in indices {
+                let expr = proj.expr.get(idx)?.clone().unalias();
+                let Expr::Column(c) = expr else {
+                    return None;
+                };
+                cols.push(c.name);
+            }
+            Some(cols)
+        }
+        KeysOrExprs::Exprs(exprs) => {
+            let mut cols = Vec::with_capacity(exprs.len());
+            for e in exprs {
+                let Expr::Column(c) = e.clone().unalias() else {
+                    return None;
+                };
+                cols.push(c.name);
+            }
+            Some(cols)
+        }
     }
 }
 
@@ -417,7 +518,7 @@ impl TreeNodeVisitor<'_> for PlanToGraphVisitor<'_> {
         let arroyo_extension: &dyn ArroyoExtension = node
             .try_into()
             .map_err(|e: DataFusionError| e.context("converting extension"))?;
-        self.build_extension(input_nodes, arroyo_extension)?;
+        self.build_extension(input_nodes, node.as_ref(), arroyo_extension)?;
 
         Ok(TreeNodeRecursion::Continue)
     }
