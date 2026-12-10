@@ -84,18 +84,13 @@ fn contains_col_lit_eq(conjuncts: &[Expr], col: &Column, val: &ScalarValue) -> b
         .any(|c| matches!(extract_col_lit_eq(c), Some((ref c2, ref v2)) if c2 == col && v2 == val))
 }
 
-/// Collect `col = non_null_lit` equalities from top-level `Filter` nodes on `plan`.
-fn collect_top_level_const_eqs(plan: &LogicalPlan) -> Vec<(Column, ScalarValue)> {
+fn collect_top_level_predicates(plan: &LogicalPlan) -> Vec<Expr> {
     let mut out = Vec::new();
     let mut cur = plan;
     loop {
         match cur {
             LogicalPlan::Filter(f) => {
-                for c in split_conjuncts(&f.predicate) {
-                    if let Some(pair) = extract_col_lit_eq(&c) {
-                        out.push(pair);
-                    }
-                }
+                out.extend(split_conjuncts(&f.predicate));
                 cur = f.input.as_ref();
             }
             LogicalPlan::SubqueryAlias(sa) => {
@@ -107,11 +102,60 @@ fn collect_top_level_const_eqs(plan: &LogicalPlan) -> Vec<(Column, ScalarValue)>
     out
 }
 
-/// Check if `plan` already enforces `col = val` in its top-level `Filter`s.
-fn plan_has_const_eq(plan: &LogicalPlan, col: &Column, val: &ScalarValue) -> bool {
-    collect_top_level_const_eqs(plan)
-        .iter()
-        .any(|(c, v)| c == col && v == val)
+/// If `expr` is a single-column comparison/range/IN-list predicate over non-null literals
+/// (`col op lit`, `lit op col`, `col BETWEEN lit1 AND lit2`, `col IN (lit1, ...)`),
+/// returns the referenced column.
+fn extract_propagatable_single_col_pred(expr: &Expr) -> Option<Column> {
+    match expr {
+        Expr::BinaryExpr(BinaryExpr { left, op, right })
+            if matches!(
+                op,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+            ) =>
+        {
+            match (left.as_ref(), right.as_ref()) {
+                (Expr::Column(c), r) if is_non_null_literal(r).is_some() => Some(c.clone()),
+                (l, Expr::Column(c)) if is_non_null_literal(l).is_some() => Some(c.clone()),
+                _ => None,
+            }
+        }
+        Expr::Between(b)
+            if !b.negated
+                && is_non_null_literal(&b.low).is_some()
+                && is_non_null_literal(&b.high).is_some() =>
+        {
+            match b.expr.as_ref() {
+                Expr::Column(c) => Some(c.clone()),
+                _ => None,
+            }
+        }
+        Expr::InList(il)
+            if !il.negated
+                && !il.list.is_empty()
+                && il.list.iter().all(|item| is_non_null_literal(item).is_some()) =>
+        {
+            match il.expr.as_ref() {
+                Expr::Column(c) => Some(c.clone()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn substitute_single_col(expr: &Expr, target_col: &Column) -> Expr {
+    expr.clone()
+        .transform_up(|e| match e {
+            Expr::Column(_) => Ok(Transformed::yes(Expr::Column(target_col.clone()))),
+            other => Ok(Transformed::no(other)),
+        })
+        .map(|t| t.data)
+        .unwrap_or_else(|_| expr.clone())
 }
 
 /// Resolve a column reference against a plan's schema so qualifiers match.
@@ -295,24 +339,26 @@ impl OptimizerRule for PropagateEquijoinConstants {
                 let mut changed = false;
 
                 if propagate_l_to_r {
-                    let left_consts = collect_top_level_const_eqs(&join.left);
+                    let left_preds = collect_top_level_predicates(&join.left);
+                    let right_existing = collect_top_level_predicates(&join.right);
                     let mut right_new_preds = Vec::new();
                     for (l_expr, r_expr) in &join.on {
                         if let (Expr::Column(l_col), Expr::Column(r_col)) = (l_expr, r_expr) {
                             let resolved_l = resolve_column(&join.left, l_col);
                             let resolved_r = resolve_column(&join.right, r_col);
                             if let (Some(rl), Some(rr)) = (resolved_l, resolved_r) {
-                                for (c, v) in &left_consts {
-                                    let c_resolved =
-                                        resolve_column(&join.left, c).unwrap_or_else(|| c.clone());
-                                    if c_resolved == rl
-                                        && !plan_has_const_eq(&join.right, &rr, v)
-                                        && !contains_col_lit_eq(&right_new_preds, &rr, v)
-                                    {
-                                        right_new_preds.push(
-                                            Expr::Column(rr.clone())
-                                                .eq(Expr::Literal(v.clone(), None)),
-                                        );
+                                for pred in &left_preds {
+                                    if let Some(c) = extract_propagatable_single_col_pred(pred) {
+                                        let c_resolved = resolve_column(&join.left, &c)
+                                            .unwrap_or(c);
+                                        if c_resolved == rl {
+                                            let mapped = substitute_single_col(pred, &rr);
+                                            if !right_existing.contains(&mapped)
+                                                && !right_new_preds.contains(&mapped)
+                                            {
+                                                right_new_preds.push(mapped);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -328,24 +374,26 @@ impl OptimizerRule for PropagateEquijoinConstants {
                 }
 
                 if propagate_r_to_l {
-                    let right_consts = collect_top_level_const_eqs(&join.right);
+                    let right_preds = collect_top_level_predicates(&join.right);
+                    let left_existing = collect_top_level_predicates(&join.left);
                     let mut left_new_preds = Vec::new();
                     for (l_expr, r_expr) in &join.on {
                         if let (Expr::Column(l_col), Expr::Column(r_col)) = (l_expr, r_expr) {
                             let resolved_l = resolve_column(&join.left, l_col);
                             let resolved_r = resolve_column(&join.right, r_col);
                             if let (Some(rl), Some(rr)) = (resolved_l, resolved_r) {
-                                for (c, v) in &right_consts {
-                                    let c_resolved =
-                                        resolve_column(&join.right, c).unwrap_or_else(|| c.clone());
-                                    if c_resolved == rr
-                                        && !plan_has_const_eq(&join.left, &rl, v)
-                                        && !contains_col_lit_eq(&left_new_preds, &rl, v)
-                                    {
-                                        left_new_preds.push(
-                                            Expr::Column(rl.clone())
-                                                .eq(Expr::Literal(v.clone(), None)),
-                                        );
+                                for pred in &right_preds {
+                                    if let Some(c) = extract_propagatable_single_col_pred(pred) {
+                                        let c_resolved = resolve_column(&join.right, &c)
+                                            .unwrap_or(c);
+                                        if c_resolved == rr {
+                                            let mapped = substitute_single_col(pred, &rl);
+                                            if !left_existing.contains(&mapped)
+                                                && !left_new_preds.contains(&mapped)
+                                            {
+                                                left_new_preds.push(mapped);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2214,6 +2262,66 @@ mod view_inlining_tests {
         assert!(
             !shuffle_has_unused,
             "expected unused_wide_col to be pruned through inlined single-use view"
+        );
+    }
+}
+
+#[cfg(test)]
+mod range_prop_tests {
+    use crate::tables::{Table, produce_optimized_plan};
+    use crate::{ArroyoSchemaProvider, parse_sql};
+    use datafusion::logical_expr::LogicalPlan;
+
+    fn optimize_sql(ddl_and_query: &str) -> LogicalPlan {
+        let mut provider = ArroyoSchemaProvider::new();
+        let stmts = parse_sql(ddl_and_query).unwrap();
+        let mut last = None;
+        for stmt in stmts {
+            if let Some(table) = Table::try_from_statement(&stmt, &provider).unwrap() {
+                provider.insert_table(table);
+            } else {
+                last = Some(produce_optimized_plan(&stmt, &provider).unwrap());
+            }
+        }
+        last.expect("expected a query statement")
+    }
+
+    #[test]
+    fn test_propagate_range_and_in_list_across_equijoin() {
+        let sql = r#"
+        CREATE TABLE a (
+            id BIGINT NOT NULL,
+            val BIGINT
+        ) WITH (
+            connector = 'kafka',
+            bootstrap_servers = 'localhost:9092',
+            topic = 'a',
+            type = 'source',
+            format = 'json'
+        );
+
+        CREATE TABLE b (
+            id BIGINT NOT NULL,
+            score BIGINT
+        ) WITH (
+            connector = 'kafka',
+            bootstrap_servers = 'localhost:9092',
+            topic = 'b',
+            type = 'source',
+            format = 'json'
+        );
+
+        SELECT a.val, b.score
+        FROM a JOIN b ON a.id = b.id
+        WHERE a.id >= 100 AND a.id IN (100, 200, 300);
+        "#;
+
+        let plan = optimize_sql(sql);
+        let plan_str = format!("{}", plan.display_indent());
+        assert!(
+            plan_str.contains("b.id >= Int64(100)")
+                && (plan_str.contains("b.id IN") || plan_str.contains("b.id = Int64(200)")),
+            "expected range and IN-list filters propagated to b, got:\n{plan_str}"
         );
     }
 }
