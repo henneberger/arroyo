@@ -29,7 +29,9 @@ use crate::extension::aggregate::AggregateExtension;
 use crate::extension::debezium::{
     DEBEZIUM_UNROLLING_EXTENSION_NAME, DebeziumUnrollingExtension, TO_DEBEZIUM_EXTENSION_NAME,
 };
+use crate::extension::join::JoinExtension;
 use crate::extension::key_calculation::{KeyCalculationExtension, KeysOrExprs};
+use crate::extension::projection::ProjectionExtension;
 use crate::extension::updating_aggregate::UpdatingAggregateExtension;
 use crate::extension::window_fn::WindowFunctionExtension;
 use crate::extension::{ArroyoExtension, NodeWithIncomingEdges};
@@ -359,7 +361,8 @@ impl PlanToGraphVisitor<'_> {
         // with empty keys), replace the Shuffle edge with Forward.
         let is_keyed_shuffle_op = udln.as_any().is::<AggregateExtension>()
             || udln.as_any().is::<UpdatingAggregateExtension>()
-            || udln.as_any().is::<WindowFunctionExtension>();
+            || udln.as_any().is::<WindowFunctionExtension>()
+            || udln.as_any().is::<ProjectionExtension>();
         let mut new_partition_keys: Option<Vec<String>> = None;
 
         if is_keyed_shuffle_op
@@ -378,6 +381,14 @@ impl PlanToGraphVisitor<'_> {
                     }
                 }
                 new_partition_keys = Some(down_keys);
+            }
+        } else if udln.as_any().is::<JoinExtension>() && input_nodes.len() == 2 {
+            // JoinExtension hash-partitions both inputs on their join keys, so its output
+            // is guaranteed to be partitioned by the left (and equivalently right) join keys.
+            if let Some(left_keys) = self.computed_key_cols.get(&input_nodes[0]).cloned()
+                && !left_keys.is_empty()
+            {
+                new_partition_keys = Some(left_keys);
             }
         }
 
@@ -429,6 +440,38 @@ fn schema_contains_all_columns(schema: &ArroyoSchemaRef, cols: &[String]) -> boo
         .all(|c| schema.schema.fields().iter().any(|f| f.name() == c))
 }
 
+fn unwrap_col_name(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Column(c) => Some(c.name.clone()),
+        Expr::Alias(a) => unwrap_col_name(&a.expr),
+        Expr::Cast(c) => unwrap_col_name(&c.expr),
+        Expr::TryCast(c) => unwrap_col_name(&c.expr),
+        Expr::ScalarFunction(sf)
+            if matches!(
+                sf.func.name().to_lowercase().as_str(),
+                "identity" | "coalesce" | "concat" | "concat_ws"
+            ) =>
+        {
+            // Injective single-column formatting (e.g. Hive partition path `cluster=<val>`).
+            let mut found: Option<String> = None;
+            for arg in &sf.args {
+                if matches!(arg, Expr::Literal(_, _)) {
+                    continue;
+                }
+                let col = unwrap_col_name(arg)?;
+                if let Some(prev) = &found
+                    && prev != &col
+                {
+                    return None;
+                }
+                found = Some(col);
+            }
+            found
+        }
+        _ => None,
+    }
+}
+
 fn extract_key_calc_column_names(key_ext: &KeyCalculationExtension) -> Option<Vec<String>> {
     match &key_ext.keys {
         KeysOrExprs::Keys(indices) => {
@@ -440,21 +483,15 @@ fn extract_key_calc_column_names(key_ext: &KeyCalculationExtension) -> Option<Ve
             };
             let mut cols = Vec::with_capacity(indices.len());
             for &idx in indices {
-                let expr = proj.expr.get(idx)?.clone().unalias();
-                let Expr::Column(c) = expr else {
-                    return None;
-                };
-                cols.push(c.name);
+                let expr = proj.expr.get(idx)?;
+                cols.push(unwrap_col_name(expr)?);
             }
             Some(cols)
         }
         KeysOrExprs::Exprs(exprs) => {
             let mut cols = Vec::with_capacity(exprs.len());
             for e in exprs {
-                let Expr::Column(c) = e.clone().unalias() else {
-                    return None;
-                };
-                cols.push(c.name);
+                cols.push(unwrap_col_name(e)?);
             }
             Some(cols)
         }

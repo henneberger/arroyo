@@ -444,3 +444,75 @@ async fn test_debezium_updating_table_prunes_unused_columns() {
         "expected unused_blob pruned from Debezium updating source before UpdatingAggregate shuffle"
     );
 }
+
+#[test(tokio::test)]
+async fn test_redundant_shuffle_eliminated_after_join_on_same_key() {
+    let sql = r#"
+    CREATE TABLE a (
+        k BIGINT NOT NULL,
+        v1 BIGINT NOT NULL
+    ) WITH (
+        connector = 'kafka',
+        bootstrap_servers = 'localhost:9092',
+        topic = 'a',
+        type = 'source',
+        format = 'json'
+    );
+
+    CREATE TABLE b (
+        k BIGINT NOT NULL,
+        v2 BIGINT NOT NULL
+    ) WITH (
+        connector = 'kafka',
+        bootstrap_servers = 'localhost:9092',
+        topic = 'b',
+        type = 'source',
+        format = 'json'
+    );
+
+    SELECT a.k, SUM(a.v1 + b.v2) AS total
+    FROM a JOIN b ON a.k = b.k
+    GROUP BY a.k, tumble(INTERVAL '1 minute');
+    "#;
+
+    // Join already hash-partitions on `k`, so the downstream tumble aggregate on `k`
+    // does not need a Shuffle edge!
+    assert_eq!(shuffle_routing_keys(sql).await.len(), 0);
+}
+
+#[test(tokio::test)]
+async fn test_redundant_shuffle_eliminated_for_partitioned_sink_matching_group_key() {
+    let sql = r#"
+    CREATE TABLE events (
+        cluster TEXT NOT NULL,
+        v BIGINT NOT NULL
+    ) WITH (
+        connector = 'kafka',
+        bootstrap_servers = 'localhost:9092',
+        topic = 'events',
+        type = 'source',
+        format = 'json'
+    );
+
+    CREATE TABLE sink (
+        cluster TEXT NOT NULL,
+        total BIGINT
+    ) WITH (
+        connector = 'filesystem',
+        path = 's3://my-bucket/events',
+        type = 'sink',
+        format = 'parquet',
+        'partitioning.fields' = [cluster],
+        'shuffle_by_partition.enabled' = true
+    );
+
+    INSERT INTO sink
+    SELECT cluster, SUM(v) AS total
+    FROM events
+    GROUP BY cluster, tumble(INTERVAL '1 minute');
+    "#;
+
+    // Only the aggregate shuffle on `cluster` is needed; the sink's partition shuffle
+    // on `cluster` is eliminated to Forward.
+    assert_eq!(shuffle_routing_keys(sql).await.len(), 1);
+}
