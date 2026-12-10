@@ -581,10 +581,6 @@ impl StreamingOptimizeProjections {
         for (name, table) in schema_provider.tables() {
             match table {
                 Table::ConnectorTable(ct) => {
-                    if ct.is_updating() {
-                        required_cols.insert(name.clone(), RequiredScanCols::All);
-                        continue;
-                    }
                     let mut needed = BTreeSet::new();
                     let mut add_field_and_deps = |field_name: &str| {
                         if let Some((idx, spec)) = ct

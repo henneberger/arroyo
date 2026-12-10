@@ -166,10 +166,6 @@ impl SourceRewriter<'_> {
         });
 
         let (projection_input, projection) = if table.is_updating() {
-            let mut projection_offsets = table_scan.projection.clone();
-            if let Some(offsets) = projection_offsets.as_mut() {
-                offsets.push(table.fields.len())
-            }
             (
                 LogicalPlan::Extension(Extension {
                     node: Arc::new(DebeziumUnrollingExtension::try_new(
@@ -177,7 +173,7 @@ impl SourceRewriter<'_> {
                         table.primary_keys.clone(),
                     )?),
                 }),
-                None,
+                table_scan.projection.clone(),
             )
         } else {
             (table_source_extension, table_scan.projection.clone())

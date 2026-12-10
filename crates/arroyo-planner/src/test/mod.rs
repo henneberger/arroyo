@@ -402,3 +402,45 @@ async fn test_window_tvf_fusion_merges_different_aggregates_across_sinks() {
         "expected SUM(v1) and MAX(v2) over same (events, k, tumble(1m)) to fuse into 1 TumblingWindowAggregate"
     );
 }
+
+#[test(tokio::test)]
+async fn test_debezium_updating_table_prunes_unused_columns() {
+    let sql = r#"
+    CREATE TABLE cdc_orders (
+        id BIGINT NOT NULL PRIMARY KEY,
+        amount BIGINT NOT NULL,
+        unused_blob TEXT
+    ) WITH (
+        connector = 'kafka',
+        bootstrap_servers = 'localhost:9092',
+        topic = 'cdc_orders',
+        type = 'source',
+        format = 'debezium_json'
+    );
+
+    SELECT id, SUM(amount) AS total
+    FROM cdc_orders
+    GROUP BY id;
+    "#;
+
+    let compiled = parse_and_get_program(sql, ArroyoSchemaProvider::new(), SqlConfig::default())
+        .await
+        .unwrap();
+
+    let shuffle_has_unused = compiled
+        .program
+        .graph
+        .edge_weights()
+        .filter(|e| e.edge_type == LogicalEdgeType::Shuffle)
+        .any(|e| {
+            e.schema
+                .schema
+                .fields()
+                .iter()
+                .any(|f| f.name() == "unused_blob")
+        });
+    assert!(
+        !shuffle_has_unused,
+        "expected unused_blob pruned from Debezium updating source before UpdatingAggregate shuffle"
+    );
+}
