@@ -338,3 +338,67 @@ async fn test_two_phase_local_global_for_global_tumbling_window() {
         "expected only 1 Shuffle edge (between local and global stages)"
     );
 }
+
+#[test(tokio::test)]
+async fn test_window_tvf_fusion_merges_different_aggregates_across_sinks() {
+    let sql = r#"
+    CREATE TABLE events (
+        k BIGINT NOT NULL,
+        v1 BIGINT NOT NULL,
+        v2 BIGINT NOT NULL
+    ) WITH (
+        connector = 'kafka',
+        bootstrap_servers = 'localhost:9092',
+        topic = 'events',
+        type = 'source',
+        format = 'json'
+    );
+
+    CREATE TABLE sink_sum (
+        k BIGINT NOT NULL,
+        total BIGINT
+    ) WITH (
+        connector = 'kafka',
+        bootstrap_servers = 'localhost:9092',
+        topic = 'sink_sum',
+        type = 'sink',
+        format = 'json'
+    );
+
+    CREATE TABLE sink_max (
+        k BIGINT NOT NULL,
+        peak BIGINT
+    ) WITH (
+        connector = 'kafka',
+        bootstrap_servers = 'localhost:9092',
+        topic = 'sink_max',
+        type = 'sink',
+        format = 'json'
+    );
+
+    INSERT INTO sink_sum
+    SELECT k, SUM(v1) AS total FROM events GROUP BY k, tumble(INTERVAL '1 minute');
+
+    INSERT INTO sink_max
+    SELECT k, MAX(v2) AS peak FROM events GROUP BY k, tumble(INTERVAL '1 minute');
+    "#;
+
+    let compiled = parse_and_get_program(sql, ArroyoSchemaProvider::new(), SqlConfig::default())
+        .await
+        .unwrap();
+
+    let agg_count = compiled
+        .program
+        .graph
+        .node_weights()
+        .flat_map(|n| n.operator_chain.iter())
+        .filter(|(op, _)| {
+            op.operator_name == arroyo_datastream::logical::OperatorName::TumblingWindowAggregate
+        })
+        .count();
+
+    assert_eq!(
+        agg_count, 1,
+        "expected SUM(v1) and MAX(v2) over same (events, k, tumble(1m)) to fuse into 1 TumblingWindowAggregate"
+    );
+}

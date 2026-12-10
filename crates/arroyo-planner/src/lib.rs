@@ -971,15 +971,25 @@ pub async fn parse_and_get_arrow_program(
     let mut used_connections = HashSet::new();
     let mut extensions = vec![];
 
-    for insert in inserts {
-        let (plan, sink_name) = match insert {
+    // Fuse multi-sink windowed aggregates over the same (source, window, group_keys)
+    // before rewriting so CommonSubplanOptimizer merges them into a single operator.
+    let mut insert_plans: Vec<(LogicalPlan, Option<String>)> = inserts
+        .into_iter()
+        .map(|insert| match insert {
             Insert::InsertQuery {
                 sink_name,
                 logical_plan,
             } => (logical_plan, Some(sink_name)),
             Insert::Anonymous { logical_plan } => (logical_plan, None),
-        };
+        })
+        .collect();
+    let mut raw_plans: Vec<LogicalPlan> = insert_plans.iter().map(|(p, _)| p.clone()).collect();
+    optimizer::fuse_multi_sink_window_aggregates(&mut raw_plans)?;
+    for ((plan_slot, _), fused) in insert_plans.iter_mut().zip(raw_plans.into_iter()) {
+        *plan_slot = fused;
+    }
 
+    for (plan, sink_name) in insert_plans {
         let mut plan_rewrite = rewrite_plan(plan, &schema_provider)?;
 
         // if any of the outgoing fields are datafusion_json_function's union JSON

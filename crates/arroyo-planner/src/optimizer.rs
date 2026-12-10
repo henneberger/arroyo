@@ -2145,6 +2145,198 @@ impl OptimizerRule for SplitWindowedCountDistinct {
     }
 }
 
+/// Extract a top-level windowed `Aggregate` (optionally beneath a single `Projection`).
+fn extract_top_window_agg(plan: &LogicalPlan) -> Option<(Option<&Projection>, &Aggregate)> {
+    let (proj, agg) = match plan {
+        LogicalPlan::Aggregate(a) => (None, a),
+        LogicalPlan::Projection(p) => match p.input.as_ref() {
+            LogicalPlan::Aggregate(a) => (Some(p), a),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if agg.group_expr.iter().any(is_window_tumble_or_hop) && !agg.aggr_expr.is_empty() {
+        Some((proj, agg))
+    } else {
+        None
+    }
+}
+
+/// Check if two `Aggregate` inputs are identical or are `TableScan`s of the same table
+/// with identical filters/fetch, returning their merged input (unioning scan projections).
+fn merge_compatible_agg_inputs(a: &LogicalPlan, b: &LogicalPlan) -> Result<Option<LogicalPlan>> {
+    if a == b {
+        return Ok(Some(a.clone()));
+    }
+    if let (LogicalPlan::TableScan(ta), LogicalPlan::TableScan(tb)) = (a, b)
+        && ta.table_name == tb.table_name
+        && ta.filters == tb.filters
+        && ta.fetch == tb.fetch
+    {
+        let merged_proj = match (&ta.projection, &tb.projection) {
+            (Some(pa), Some(pb)) => {
+                let mut set: BTreeSet<usize> = pa.iter().copied().collect();
+                set.extend(pb.iter().copied());
+                Some(set.into_iter().collect())
+            }
+            _ => None,
+        };
+        let merged = LogicalPlan::TableScan(datafusion::logical_expr::TableScan::try_new(
+            ta.table_name.clone(),
+            ta.source.clone(),
+            merged_proj,
+            ta.filters.clone(),
+            ta.fetch,
+        )?);
+        return Ok(Some(merged));
+    }
+    Ok(None)
+}
+
+/// Multi-sink Window TVF fusion (`CypherLean/Materialize/StreamOpt.lean` `fuseWindowTvfs_sound`).
+///
+/// When multiple `INSERT INTO` queries compute *different* aggregates over the same
+/// `(source, group_expr)` (including matching `tumble`/`hop` window), fuses them into a single
+/// shared `Aggregate` computing the union of `aggr_expr`s, with thin per-sink `Projection`s.
+/// Downstream `CommonSubplanOptimizer` then merges the identical stateful window operators
+/// into a single operator feeding all sinks.
+pub(crate) fn fuse_multi_sink_window_aggregates(plans: &mut [LogicalPlan]) -> Result<()> {
+    if plans.len() < 2 {
+        return Ok(());
+    }
+
+    // Group plan indices that share compatible inputs and identical group_expr.
+    let mut visited = vec![false; plans.len()];
+    let mut groups: Vec<(LogicalPlan, Vec<usize>)> = Vec::new();
+
+    for i in 0..plans.len() {
+        if visited[i] {
+            continue;
+        }
+        let Some((_, agg_i)) = extract_top_window_agg(&plans[i]) else {
+            continue;
+        };
+        let mut merged_input = agg_i.input.as_ref().clone();
+        let mut members = vec![i];
+        visited[i] = true;
+
+        for j in (i + 1)..plans.len() {
+            if visited[j] {
+                continue;
+            }
+            let Some((_, agg_j)) = extract_top_window_agg(&plans[j]) else {
+                continue;
+            };
+            if agg_i.group_expr != agg_j.group_expr {
+                continue;
+            }
+            if let Some(new_merged) = merge_compatible_agg_inputs(&merged_input, &agg_j.input)? {
+                merged_input = new_merged;
+                members.push(j);
+                visited[j] = true;
+            }
+        }
+
+        if members.len() >= 2 {
+            groups.push((merged_input, members));
+        }
+    }
+
+    for (merged_input, members) in groups {
+        // Collect the union of all aggr_exprs across the group (deduplicated by unaliased expr).
+        let group_expr = extract_top_window_agg(&plans[members[0]])
+            .unwrap()
+            .1
+            .group_expr
+            .clone();
+        let group_len = group_expr.len();
+
+        let mut combined_aggs: Vec<Expr> = Vec::new();
+        let mut canonical_keys: Vec<Expr> = Vec::new();
+        let mut member_agg_maps: Vec<Vec<usize>> = Vec::with_capacity(members.len());
+
+        for &idx in &members {
+            let (_, agg) = extract_top_window_agg(&plans[idx]).unwrap();
+            let mut mapping = Vec::with_capacity(agg.aggr_expr.len());
+            for ae in &agg.aggr_expr {
+                let key = ae.clone().unalias();
+                if let Some(pos) = canonical_keys.iter().position(|k| k == &key) {
+                    mapping.push(pos);
+                } else {
+                    let pos = combined_aggs.len();
+                    canonical_keys.push(key.clone());
+                    combined_aggs.push(key.alias(format!("__fused_agg_{pos}")));
+                    mapping.push(pos);
+                }
+            }
+            member_agg_maps.push(mapping);
+        }
+
+        // Only fuse when the combined aggregate actually adds shared expressions.
+        if members.iter().all(|&idx| {
+            extract_top_window_agg(&plans[idx])
+                .unwrap()
+                .1
+                .aggr_expr
+                .len()
+                == combined_aggs.len()
+        }) && combined_aggs.len() == extract_top_window_agg(&plans[members[0]]).unwrap().1.aggr_expr.len()
+        {
+            // Already identical aggr_exprs — CommonSubplanOptimizer handles this directly.
+            continue;
+        }
+
+        let fused_agg = Arc::new(LogicalPlan::Aggregate(Aggregate::try_new(
+            Arc::new(merged_input),
+            group_expr,
+            combined_aggs,
+        )?));
+
+        for (&idx, agg_map) in members.iter().zip(member_agg_maps.iter()) {
+            let (outer_proj, orig_agg) = extract_top_window_agg(&plans[idx]).unwrap();
+            let orig_agg_schema = orig_agg.schema.clone();
+            let outer_proj_owned = outer_proj.cloned();
+
+            // Project fused_agg down to orig_agg's exact schema.
+            let mut narrow_exprs = Vec::with_capacity(orig_agg_schema.fields().len());
+            for col_i in 0..orig_agg_schema.fields().len() {
+                let (oq, of) = orig_agg_schema.qualified_field(col_i);
+                let fused_idx = if col_i < group_len {
+                    col_i
+                } else {
+                    group_len + agg_map[col_i - group_len]
+                };
+                let (fq, ff) = fused_agg.schema().qualified_field(fused_idx);
+                let col_expr = Expr::Column(Column::new(fq.cloned(), ff.name()));
+                let expr = if fq == oq && ff.name() == of.name() {
+                    col_expr
+                } else {
+                    col_expr.alias_qualified(oq.cloned(), of.name())
+                };
+                narrow_exprs.push(expr);
+            }
+
+            let narrowed = LogicalPlan::Projection(Projection::try_new_with_schema(
+                narrow_exprs,
+                fused_agg.clone(),
+                orig_agg_schema,
+            )?);
+
+            plans[idx] = if let Some(proj) = outer_proj_owned {
+                LogicalPlan::Projection(Projection::try_new_with_schema(
+                    proj.expr,
+                    Arc::new(narrowed),
+                    proj.schema,
+                )?)
+            } else {
+                narrowed
+            };
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
