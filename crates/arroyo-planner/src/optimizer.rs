@@ -1688,6 +1688,155 @@ pub(crate) fn push_window_top_n_fetch(plan: LogicalPlan) -> Result<LogicalPlan> 
     Ok(res.data)
 }
 
+/// Intra-SELECT aggregate simplification & deduplication (`CypherLean/Optimize/AggSimplify.lean`
+/// and `AggRewrite.lean` `aggReuseWithinSelect_sound`).
+///
+/// 1. Rewrites `COUNT(non_null_expr)` (without DISTINCT/FILTER) to `COUNT(1)`, eliminating
+///    per-row null checks and allowing `StreamingOptimizeProjections` to prune the column.
+/// 2. Deduplicates structurally identical aggregate expressions within the same `Aggregate`
+///    (e.g. `COUNT(*)` + `COUNT(non_null_col)` after step 1, or repeated `SUM(x)`), computing
+///    each distinct accumulator once and projecting aliases above the `Aggregate`.
+#[derive(Debug, Default)]
+pub struct SimplifyAndDeduplicateAggregates;
+
+fn simplify_count_non_null(expr: &Expr, input_schema: &DFSchemaRef) -> Option<Expr> {
+    let (inner, alias_info) = match expr {
+        Expr::Alias(a) => (a.expr.as_ref(), Some((a.relation.clone(), a.name.clone()))),
+        other => (other, None),
+    };
+    let Expr::AggregateFunction(af) = inner else {
+        return None;
+    };
+    if !af.func.name().eq_ignore_ascii_case("count")
+        || af.params.distinct
+        || af.params.filter.is_some()
+        || !af.params.order_by.is_empty()
+        || af.params.args.len() != 1
+    {
+        return None;
+    }
+    let arg = &af.params.args[0];
+    // Already COUNT(1) / literal.
+    if matches!(arg, Expr::Literal(_, _)) {
+        return None;
+    }
+    if !matches!(arg, Expr::Column(_)) {
+        return None;
+    }
+    if arg.nullable(input_schema).ok() != Some(false) {
+        return None;
+    }
+    let mut new_af = af.clone();
+    new_af.params.args = vec![lit(1i64)];
+    let new_expr = Expr::AggregateFunction(new_af);
+    Some(match alias_info {
+        Some((rel, name)) => new_expr.alias_qualified(rel, name),
+        None => new_expr,
+    })
+}
+
+impl OptimizerRule for SimplifyAndDeduplicateAggregates {
+    fn name(&self) -> &str {
+        "arroyo_simplify_and_deduplicate_aggregates"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
+    }
+
+    fn supports_rewrite(&self) -> bool {
+        true
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        _config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let LogicalPlan::Aggregate(agg) = plan else {
+            return Ok(Transformed::no(plan));
+        };
+        if agg.aggr_expr.is_empty() {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+        }
+
+        let input_schema = agg.input.schema();
+        let mut changed = false;
+        let simplified: Vec<Expr> = agg
+            .aggr_expr
+            .iter()
+            .map(|e| {
+                if let Some(s) = simplify_count_non_null(e, input_schema) {
+                    changed = true;
+                    s
+                } else {
+                    e.clone()
+                }
+            })
+            .collect();
+
+        // Deduplicate structurally identical aggregate expressions (ignoring outer alias).
+        let mut unique_aggs: Vec<Expr> = Vec::with_capacity(simplified.len());
+        let mut canonical_keys: Vec<Expr> = Vec::with_capacity(simplified.len());
+        let mut old_to_unique: Vec<usize> = Vec::with_capacity(simplified.len());
+
+        for expr in &simplified {
+            let key = expr.clone().unalias();
+            if let Some(pos) = canonical_keys.iter().position(|k| k == &key) {
+                old_to_unique.push(pos);
+                changed = true;
+            } else {
+                let pos = unique_aggs.len();
+                canonical_keys.push(key);
+                unique_aggs.push(expr.clone());
+                old_to_unique.push(pos);
+            }
+        }
+
+        if !changed {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+        }
+
+        let orig_schema = agg.schema.clone();
+        let group_len = agg.group_expr.len();
+        let new_agg = LogicalPlan::Aggregate(Aggregate::try_new(
+            agg.input.clone(),
+            agg.group_expr.clone(),
+            unique_aggs,
+        )?);
+
+        // Restore the exact original output schema (preserving column names/aliases).
+        if new_agg.schema() == &orig_schema {
+            return Ok(Transformed::yes(new_agg));
+        }
+
+        let mut proj_exprs = Vec::with_capacity(orig_schema.fields().len());
+        for i in 0..orig_schema.fields().len() {
+            let (orig_q, orig_f) = orig_schema.qualified_field(i);
+            let new_idx = if i < group_len {
+                i
+            } else {
+                group_len + old_to_unique[i - group_len]
+            };
+            let (new_q, new_f) = new_agg.schema().qualified_field(new_idx);
+            let col_expr = Expr::Column(Column::new(new_q.cloned(), new_f.name()));
+            let expr = if new_q == orig_q && new_f.name() == orig_f.name() {
+                col_expr
+            } else {
+                col_expr.alias_qualified(orig_q.cloned(), orig_f.name())
+            };
+            proj_exprs.push(expr);
+        }
+
+        let projected = LogicalPlan::Projection(Projection::try_new_with_schema(
+            proj_exprs,
+            Arc::new(new_agg),
+            orig_schema,
+        )?);
+        Ok(Transformed::yes(projected))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2322,6 +2471,57 @@ mod range_prop_tests {
             plan_str.contains("b.id >= Int64(100)")
                 && (plan_str.contains("b.id IN") || plan_str.contains("b.id = Int64(200)")),
             "expected range and IN-list filters propagated to b, got:\n{plan_str}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod agg_simplify_tests {
+    use crate::tables::{Table, produce_optimized_plan};
+    use crate::{ArroyoSchemaProvider, parse_sql};
+    use datafusion::logical_expr::LogicalPlan;
+
+    fn optimize_sql(ddl_and_query: &str) -> LogicalPlan {
+        let mut provider = ArroyoSchemaProvider::new();
+        let stmts = parse_sql(ddl_and_query).unwrap();
+        let mut last = None;
+        for stmt in stmts {
+            if let Some(table) = Table::try_from_statement(&stmt, &provider).unwrap() {
+                provider.insert_table(table);
+            } else {
+                last = Some(produce_optimized_plan(&stmt, &provider).unwrap());
+            }
+        }
+        last.expect("expected a query statement")
+    }
+
+    #[test]
+    fn test_count_non_null_simplified_and_deduplicated_with_count_star() {
+        let sql = r#"
+        CREATE TABLE events (
+            k BIGINT NOT NULL,
+            non_null_id BIGINT NOT NULL
+        ) WITH (
+            connector = 'kafka',
+            bootstrap_servers = 'localhost:9092',
+            topic = 'events',
+            type = 'source',
+            format = 'json'
+        );
+
+        SELECT k, COUNT(*) AS c1, COUNT(non_null_id) AS c2
+        FROM events
+        GROUP BY k, tumble(INTERVAL '1 minute');
+        "#;
+
+        let plan = optimize_sql(sql);
+        let plan_str = format!("{}", plan.display_indent());
+        // `COUNT(non_null_id)` becomes `COUNT(1)`, deduplicates with `COUNT(*)`,
+        // and `non_null_id` is pruned from the TableScan!
+        assert!(
+            plan_str.contains("aggr=[[count(Int64(1))]]")
+                && !plan_str.contains("non_null_id"),
+            "expected COUNT(non_null_id) simplified to COUNT(1), deduped, and pruned, got:\n{plan_str}"
         );
     }
 }

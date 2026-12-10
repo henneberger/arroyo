@@ -203,6 +203,7 @@ pub(crate) fn produce_optimized_plan(
         // that might benefit from the following rules
         Arc::new(EliminateGroupByConstant::new()),
         Arc::new(crate::optimizer::MinimizeGroupByViaEqualities),
+        Arc::new(crate::optimizer::SimplifyAndDeduplicateAggregates),
         Arc::new(crate::optimizer::PushPreAggBelowLookupJoin::new(
             schema_provider,
         )),
