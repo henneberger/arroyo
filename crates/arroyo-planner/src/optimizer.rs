@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchemaRef, JoinType, Result, ScalarValue};
-use datafusion::functions_aggregate::expr_fn::{max, min, sum};
+use datafusion::functions_aggregate::expr_fn::{count, max, min, sum};
 use datafusion::logical_expr::{
     Aggregate, BinaryExpr, Case, Distinct, Expr, ExprSchemable, Extension, Filter, Join,
     LogicalPlan, Operator, Projection, Sort, Volatility, Window, WindowFunctionDefinition, lit,
@@ -2018,6 +2018,133 @@ impl OptimizerRule for OptimizeStreamingJoins {
     }
 }
 
+/// Windowed `COUNT(DISTINCT x)` two-stage splitting (`CypherLean/Optimize/AggTwoPhase.lean`
+/// `aggDistinctSplit_sound`, `StreamSkewSalting.lean` `saltedCountDistinct_sound`).
+///
+/// DataFusion's `SingleDistinctToGroupBy` is disabled in Arroyo because non-windowed
+/// updating aggregates cannot be nested. For tumbling/hopping windowed aggregates, Arroyo
+/// supports nested windowed aggregates (`WindowBehavior::InData`), so splitting a single
+/// `COUNT(DISTINCT x)` into:
+///   Stage 1: `GROUP BY group_keys..., window, x` (parallel deduplication across all subtasks)
+///   Stage 2: `GROUP BY group_keys..., window` computing `COUNT(x)`
+/// parallelizes distinct-set maintenance across subtasks and eliminates hot-key stragglers.
+#[derive(Debug, Default)]
+pub struct SplitWindowedCountDistinct;
+
+impl OptimizerRule for SplitWindowedCountDistinct {
+    fn name(&self) -> &str {
+        "arroyo_split_windowed_count_distinct"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
+    }
+
+    fn supports_rewrite(&self) -> bool {
+        true
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        _config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let LogicalPlan::Aggregate(agg) = plan else {
+            return Ok(Transformed::no(plan));
+        };
+
+        // Must have exactly one tumbling/hopping window expression in group_expr.
+        let window_indices: Vec<usize> = agg
+            .group_expr
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| is_window_tumble_or_hop(e).then_some(i))
+            .collect();
+        if window_indices.len() != 1 {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+        }
+
+        // Must have exactly one aggregate expression: `COUNT(DISTINCT x)` without FILTER/ORDER BY.
+        if agg.aggr_expr.len() != 1 {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+        }
+        let orig_agg_expr = &agg.aggr_expr[0];
+        let inner = match orig_agg_expr {
+            Expr::Alias(a) => a.expr.as_ref(),
+            other => other,
+        };
+        let Expr::AggregateFunction(af) = inner else {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+        };
+        if !af.func.name().eq_ignore_ascii_case("count")
+            || !af.params.distinct
+            || af.params.filter.is_some()
+            || !af.params.order_by.is_empty()
+            || af.params.args.len() != 1
+        {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+        }
+        let distinct_arg = af.params.args[0].clone();
+        if agg.group_expr.contains(&distinct_arg) {
+            return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+        }
+
+        // Stage 1: GROUP BY orig_group_expr..., distinct_arg AS __distinct_val
+        let mut stage1_group_expr = agg.group_expr.clone();
+        stage1_group_expr.push(distinct_arg.alias("__distinct_val"));
+        let stage1 = LogicalPlan::Aggregate(Aggregate::try_new(
+            agg.input.clone(),
+            stage1_group_expr,
+            vec![],
+        )?);
+
+        // Stage 2: GROUP BY stage1's original group cols (including the window col), COUNT(__distinct_val)
+        let orig_group_len = agg.group_expr.len();
+        let stage2_group_expr: Vec<Expr> = (0..orig_group_len)
+            .map(|i| {
+                let (q, f) = stage1.schema().qualified_field(i);
+                Expr::Column(Column::new(q.cloned(), f.name()))
+            })
+            .collect();
+        let (dq, df) = stage1.schema().qualified_field(orig_group_len);
+        let distinct_col = Expr::Column(Column::new(dq.cloned(), df.name()));
+        let orig_agg_name = orig_agg_expr
+            .name_for_alias()
+            .unwrap_or_else(|_| "count".to_string());
+        let stage2_agg_expr = vec![count(distinct_col).alias(orig_agg_name)];
+
+        let stage2 = LogicalPlan::Aggregate(Aggregate::try_new(
+            Arc::new(stage1),
+            stage2_group_expr,
+            stage2_agg_expr,
+        )?);
+
+        if stage2.schema() == &agg.schema {
+            Ok(Transformed::yes(stage2))
+        } else {
+            let proj_exprs: Vec<Expr> = stage2
+                .schema()
+                .iter()
+                .zip(agg.schema.iter())
+                .map(|((nq, nf), (oq, of))| {
+                    let c = Expr::Column(Column::new(nq.cloned(), nf.name()));
+                    if nq == oq && nf.name() == of.name() {
+                        c
+                    } else {
+                        c.alias_qualified(oq.cloned(), of.name())
+                    }
+                })
+                .collect();
+            let projected = LogicalPlan::Projection(Projection::try_new_with_schema(
+                proj_exprs,
+                Arc::new(stage2),
+                agg.schema.clone(),
+            )?);
+            Ok(Transformed::yes(projected))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2752,6 +2879,49 @@ mod join_opt_tests {
         assert!(
             c_pos < b_pos,
             "expected filtered stream c joined with a before unfiltered b, got:\n{plan_str}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod split_distinct_tests {
+    use crate::{ArroyoSchemaProvider, SqlConfig, parse_and_get_program};
+    use arroyo_datastream::logical::OperatorName;
+
+    #[tokio::test]
+    async fn test_windowed_count_distinct_splits_into_two_stages() {
+        let sql = r#"
+        CREATE TABLE events (
+            tenant BIGINT NOT NULL,
+            user_id BIGINT NOT NULL
+        ) WITH (
+            connector = 'kafka',
+            bootstrap_servers = 'localhost:9092',
+            topic = 'events',
+            type = 'source',
+            format = 'json'
+        );
+
+        SELECT tenant, COUNT(DISTINCT user_id) AS dau
+        FROM events
+        GROUP BY tenant, tumble(INTERVAL '1 minute');
+        "#;
+
+        let compiled = parse_and_get_program(sql, ArroyoSchemaProvider::new(), SqlConfig::default())
+            .await
+            .unwrap();
+
+        let tumble_ops = compiled
+            .program
+            .graph
+            .node_weights()
+            .flat_map(|n| n.operator_chain.iter())
+            .filter(|(op, _)| op.operator_name == OperatorName::TumblingWindowAggregate)
+            .count();
+
+        assert_eq!(
+            tumble_ops, 2,
+            "expected windowed COUNT(DISTINCT) to split into dedup stage + count stage"
         );
     }
 }
