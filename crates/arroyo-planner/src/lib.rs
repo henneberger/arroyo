@@ -5,6 +5,7 @@ pub(crate) mod extension;
 pub mod external;
 mod functions;
 pub mod logical;
+pub(crate) mod optimizer;
 pub mod physical;
 mod plan;
 mod rewriters;

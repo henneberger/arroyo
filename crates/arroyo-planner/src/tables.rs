@@ -140,7 +140,7 @@ impl From<Field> for FieldSpec {
     }
 }
 
-fn produce_optimized_plan(
+pub(crate) fn produce_optimized_plan(
     statement: &Statement,
     schema_provider: &ArroyoSchemaProvider,
 ) -> Result<LogicalPlan> {
@@ -172,6 +172,7 @@ fn produce_optimized_plan(
         Arc::new(OptimizeUnions::new()),
         Arc::new(UnionsToFilter::new()),
         Arc::new(SimplifyExpressions::new()),
+        Arc::new(crate::optimizer::SimplifyStreamingPredicates),
         Arc::new(ReplaceDistinctWithAggregate::new()),
         // EliminateJoin can turn inner joins into semi joins or remove
         // an outer-join input. Arroyo still needs both sides' event timestamps,
@@ -190,6 +191,8 @@ fn produce_optimized_plan(
         Arc::new(EliminateOuterJoin::new()),
         // Filters can't be pushed down past Limits, we should do PushDownFilter after PushDownLimit
         Arc::new(PushDownLimit::new()),
+        Arc::new(PushDownFilter::new()),
+        Arc::new(crate::optimizer::PropagateEquijoinConstants),
         Arc::new(PushDownFilter::new()),
         // This rule creates nested aggregates off of count(distinct value), which we don't support.
         //Arc::new(SingleDistinctToGroupBy::new()),

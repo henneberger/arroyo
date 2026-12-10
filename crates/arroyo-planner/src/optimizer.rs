@@ -1,0 +1,536 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{Column, DFSchemaRef, JoinType, Result, ScalarValue};
+use datafusion::logical_expr::{
+    BinaryExpr, Case, Expr, ExprSchemable, Filter, LogicalPlan, Operator, lit,
+};
+use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
+
+/// Split a boolean expression on top-level `AND` into conjuncts.
+pub(crate) fn split_conjuncts(expr: &Expr) -> Vec<Expr> {
+    let mut out = Vec::new();
+    fn rec(e: &Expr, out: &mut Vec<Expr>) {
+        match e {
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: Operator::And,
+                right,
+            }) => {
+                rec(left, out);
+                rec(right, out);
+            }
+            _ => out.push(e.clone()),
+        }
+    }
+    rec(expr, &mut out);
+    out
+}
+
+/// Join a non-empty list of conjuncts with `AND`.
+pub(crate) fn combine_conjuncts(conjuncts: Vec<Expr>) -> Option<Expr> {
+    conjuncts.into_iter().reduce(|acc, e| acc.and(e))
+}
+
+fn is_non_null_literal(expr: &Expr) -> Option<&ScalarValue> {
+    match expr {
+        Expr::Literal(sv, _) if !sv.is_null() => Some(sv),
+        _ => None,
+    }
+}
+
+fn extract_col_lit_eq(expr: &Expr) -> Option<(Column, ScalarValue)> {
+    let Expr::BinaryExpr(BinaryExpr {
+        left,
+        op: Operator::Eq,
+        right,
+    }) = expr
+    else {
+        return None;
+    };
+    match (left.as_ref(), right.as_ref()) {
+        (Expr::Column(c), r) => is_non_null_literal(r).map(|sv| (c.clone(), sv.clone())),
+        (l, Expr::Column(c)) => is_non_null_literal(l).map(|sv| (c.clone(), sv.clone())),
+        _ => None,
+    }
+}
+
+fn extract_col_col_eq(expr: &Expr) -> Option<(Column, Column)> {
+    let Expr::BinaryExpr(BinaryExpr {
+        left,
+        op: Operator::Eq,
+        right,
+    }) = expr
+    else {
+        return None;
+    };
+    match (left.as_ref(), right.as_ref()) {
+        (Expr::Column(l), Expr::Column(r)) if l != r => Some((l.clone(), r.clone())),
+        _ => None,
+    }
+}
+
+fn contains_col_lit_eq(conjuncts: &[Expr], col: &Column, val: &ScalarValue) -> bool {
+    conjuncts
+        .iter()
+        .any(|c| matches!(extract_col_lit_eq(c), Some((ref c2, ref v2)) if c2 == col && v2 == val))
+}
+
+/// Collect `col = non_null_lit` equalities from top-level `Filter` nodes on `plan`.
+fn collect_top_level_const_eqs(plan: &LogicalPlan) -> Vec<(Column, ScalarValue)> {
+    let mut out = Vec::new();
+    let mut cur = plan;
+    loop {
+        match cur {
+            LogicalPlan::Filter(f) => {
+                for c in split_conjuncts(&f.predicate) {
+                    if let Some(pair) = extract_col_lit_eq(&c) {
+                        out.push(pair);
+                    }
+                }
+                cur = f.input.as_ref();
+            }
+            LogicalPlan::SubqueryAlias(sa) => {
+                cur = sa.input.as_ref();
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// Check if `plan` already enforces `col = val` in its top-level `Filter`s.
+fn plan_has_const_eq(plan: &LogicalPlan, col: &Column, val: &ScalarValue) -> bool {
+    collect_top_level_const_eqs(plan)
+        .iter()
+        .any(|(c, v)| c == col && v == val)
+}
+
+/// Resolve a column reference against a plan's schema so qualifiers match.
+fn resolve_column(plan: &LogicalPlan, col: &Column) -> Option<Column> {
+    plan.schema()
+        .qualified_field_from_column(col)
+        .ok()
+        .map(|(q, f)| Column::new(q.cloned(), f.name()))
+}
+
+/// Equivalence-class constant propagation (`CypherLean/Optimize/ConstProp.lean`).
+///
+/// 1. Within a `Filter`, propagates `a = b AND a = c` (non-null literal `c`) to also
+///    emit `b = c`.
+/// 2. Across `Inner` (both directions), `Left` (left → right), and `Right` (right → left)
+///    equijoins, propagates `l = c` across `l = r` into a `Filter` on the opposite input
+///    so streaming join state only buffers matching keys.
+#[derive(Debug, Default)]
+pub struct PropagateEquijoinConstants;
+
+impl OptimizerRule for PropagateEquijoinConstants {
+    fn name(&self) -> &str {
+        "arroyo_propagate_equijoin_constants"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::TopDown)
+    }
+
+    fn supports_rewrite(&self) -> bool {
+        true
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        _config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        match plan {
+            LogicalPlan::Filter(filter) => {
+                let mut conjuncts = split_conjuncts(&filter.predicate);
+                let mut eq_edges: HashMap<Column, Vec<Column>> = HashMap::new();
+                let mut consts: Vec<(Column, ScalarValue)> = Vec::new();
+
+                for c in &conjuncts {
+                    if let Some((a, b)) = extract_col_col_eq(c) {
+                        eq_edges.entry(a.clone()).or_default().push(b.clone());
+                        eq_edges.entry(b).or_default().push(a);
+                    } else if let Some((col, val)) = extract_col_lit_eq(c) {
+                        consts.push((col, val));
+                    }
+                }
+
+                if eq_edges.is_empty() || consts.is_empty() {
+                    return Ok(Transformed::no(LogicalPlan::Filter(filter)));
+                }
+
+                // BFS from each constant-bound column along column-equality edges.
+                let mut added = false;
+                for (start_col, val) in consts {
+                    let mut visited: HashSet<Column> = HashSet::new();
+                    let mut stack = vec![start_col.clone()];
+                    visited.insert(start_col);
+                    while let Some(curr) = stack.pop() {
+                        if let Some(neighbors) = eq_edges.get(&curr) {
+                            for next in neighbors {
+                                if visited.insert(next.clone()) {
+                                    if !contains_col_lit_eq(&conjuncts, next, &val) {
+                                        conjuncts.push(
+                                            Expr::Column(next.clone())
+                                                .eq(Expr::Literal(val.clone(), None)),
+                                        );
+                                        added = true;
+                                    }
+                                    stack.push(next.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !added {
+                    return Ok(Transformed::no(LogicalPlan::Filter(filter)));
+                }
+
+                let new_pred = combine_conjuncts(conjuncts).expect("non-empty conjuncts");
+                Ok(Transformed::yes(LogicalPlan::Filter(Filter::try_new(
+                    new_pred,
+                    filter.input,
+                )?)))
+            }
+            LogicalPlan::Join(mut join) => {
+                if join.on.is_empty() {
+                    return Ok(Transformed::no(LogicalPlan::Join(join)));
+                }
+
+                let propagate_l_to_r =
+                    matches!(join.join_type, JoinType::Inner | JoinType::Left);
+                let propagate_r_to_l =
+                    matches!(join.join_type, JoinType::Inner | JoinType::Right);
+
+                if !propagate_l_to_r && !propagate_r_to_l {
+                    return Ok(Transformed::no(LogicalPlan::Join(join)));
+                }
+
+                let mut changed = false;
+
+                if propagate_l_to_r {
+                    let left_consts = collect_top_level_const_eqs(&join.left);
+                    let mut right_new_preds = Vec::new();
+                    for (l_expr, r_expr) in &join.on {
+                        if let (Expr::Column(l_col), Expr::Column(r_col)) = (l_expr, r_expr) {
+                            let resolved_l = resolve_column(&join.left, l_col);
+                            let resolved_r = resolve_column(&join.right, r_col);
+                            if let (Some(rl), Some(rr)) = (resolved_l, resolved_r) {
+                                for (c, v) in &left_consts {
+                                    let c_resolved =
+                                        resolve_column(&join.left, c).unwrap_or_else(|| c.clone());
+                                    if c_resolved == rl
+                                        && !plan_has_const_eq(&join.right, &rr, v)
+                                        && !contains_col_lit_eq(&right_new_preds, &rr, v)
+                                    {
+                                        right_new_preds.push(
+                                            Expr::Column(rr.clone())
+                                                .eq(Expr::Literal(v.clone(), None)),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(pred) = combine_conjuncts(right_new_preds) {
+                        join.right = Arc::new(LogicalPlan::Filter(Filter::try_new(
+                            pred,
+                            join.right,
+                        )?));
+                        changed = true;
+                    }
+                }
+
+                if propagate_r_to_l {
+                    let right_consts = collect_top_level_const_eqs(&join.right);
+                    let mut left_new_preds = Vec::new();
+                    for (l_expr, r_expr) in &join.on {
+                        if let (Expr::Column(l_col), Expr::Column(r_col)) = (l_expr, r_expr) {
+                            let resolved_l = resolve_column(&join.left, l_col);
+                            let resolved_r = resolve_column(&join.right, r_col);
+                            if let (Some(rl), Some(rr)) = (resolved_l, resolved_r) {
+                                for (c, v) in &right_consts {
+                                    let c_resolved =
+                                        resolve_column(&join.right, c).unwrap_or_else(|| c.clone());
+                                    if c_resolved == rr
+                                        && !plan_has_const_eq(&join.left, &rl, v)
+                                        && !contains_col_lit_eq(&left_new_preds, &rl, v)
+                                    {
+                                        left_new_preds.push(
+                                            Expr::Column(rl.clone())
+                                                .eq(Expr::Literal(v.clone(), None)),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(pred) = combine_conjuncts(left_new_preds) {
+                        join.left =
+                            Arc::new(LogicalPlan::Filter(Filter::try_new(pred, join.left)?));
+                        changed = true;
+                    }
+                }
+
+                if changed {
+                    Ok(Transformed::yes(LogicalPlan::Join(join)))
+                } else {
+                    Ok(Transformed::no(LogicalPlan::Join(join)))
+                }
+            }
+            other => Ok(Transformed::no(other)),
+        }
+    }
+}
+
+/// Invert simple `CASE WHEN p THEN c1 ELSE c2 END = target` predicates inside `Filter`
+/// (`CypherLean/Optimize/CasePredicateInvert.lean`) and fold `IS [NOT] NULL` on
+/// schema-non-nullable columns (`CypherLean/Optimize/NotNullFold.lean`).
+#[derive(Debug, Default)]
+pub struct SimplifyStreamingPredicates;
+
+fn try_invert_case_eq(case: &Case, target: &ScalarValue) -> Option<Expr> {
+    // Only handle searched CASE (`CASE WHEN p THEN c1 [ELSE c2] END`) with a single WHEN arm
+    // and non-null literal branch results.
+    if case.expr.is_some() || case.when_then_expr.len() != 1 {
+        return None;
+    }
+    let (when_expr, then_expr) = &case.when_then_expr[0];
+    let then_val = is_non_null_literal(then_expr)?;
+
+    match &case.else_expr {
+        Some(else_expr) => {
+            let else_val = is_non_null_literal(else_expr)?;
+            match (then_val == target, else_val == target) {
+                (true, false) => Some((**when_expr).clone()),
+                (false, true) => Some(Expr::IsNotTrue(when_expr.clone())),
+                (true, true) => Some(lit(true)),
+                (false, false) => Some(lit(false)),
+            }
+        }
+        None => {
+            // Implicit ELSE NULL: NULL = target is NULL (rejected by Filter).
+            if then_val == target {
+                Some((**when_expr).clone())
+            } else {
+                Some(lit(false))
+            }
+        }
+    }
+}
+
+fn rewrite_filter_expr(expr: Expr, schema: &DFSchemaRef) -> Result<Transformed<Expr>> {
+    let mut changed = false;
+    let mut new_conjuncts = Vec::new();
+
+    for conjunct in split_conjuncts(&expr) {
+        // 1. CasePredicateInvert on top-level Filter conjuncts (where FALSE and NULL both reject).
+        let conjunct = match &conjunct {
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: Operator::Eq,
+                right,
+            }) => {
+                if let (Expr::Case(case), Some(target)) =
+                    (left.as_ref(), is_non_null_literal(right))
+                    && let Some(inverted) = try_invert_case_eq(case, target)
+                {
+                    changed = true;
+                    inverted
+                } else if let (Some(target), Expr::Case(case)) =
+                    (is_non_null_literal(left), right.as_ref())
+                    && let Some(inverted) = try_invert_case_eq(case, target)
+                {
+                    changed = true;
+                    inverted
+                } else {
+                    conjunct
+                }
+            }
+            _ => conjunct,
+        };
+
+        // 2. NotNullFold anywhere inside the conjunct (always exact in 3VL).
+        let folded = conjunct.transform_up(|e| match &e {
+            Expr::IsNotNull(inner) if matches!(inner.as_ref(), Expr::Column(_)) => {
+                if let Ok(false) = inner.nullable(schema) {
+                    return Ok(Transformed::yes(lit(true)));
+                }
+                Ok(Transformed::no(e))
+            }
+            Expr::IsNull(inner) if matches!(inner.as_ref(), Expr::Column(_)) => {
+                if let Ok(false) = inner.nullable(schema) {
+                    return Ok(Transformed::yes(lit(false)));
+                }
+                Ok(Transformed::no(e))
+            }
+            _ => Ok(Transformed::no(e)),
+        })?;
+        if folded.transformed {
+            changed = true;
+        }
+        new_conjuncts.push(folded.data);
+    }
+
+    let combined = combine_conjuncts(new_conjuncts).expect("non-empty conjuncts");
+    if changed {
+        Ok(Transformed::yes(combined))
+    } else {
+        Ok(Transformed::no(combined))
+    }
+}
+
+impl OptimizerRule for SimplifyStreamingPredicates {
+    fn name(&self) -> &str {
+        "arroyo_simplify_streaming_predicates"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
+    }
+
+    fn supports_rewrite(&self) -> bool {
+        true
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        _config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let LogicalPlan::Filter(filter) = plan else {
+            return Ok(Transformed::no(plan));
+        };
+        let schema = filter.input.schema().clone();
+        let rewritten = rewrite_filter_expr(filter.predicate, &schema)?;
+        if rewritten.transformed {
+            Ok(Transformed::yes(LogicalPlan::Filter(Filter::try_new(
+                rewritten.data,
+                filter.input,
+            )?)))
+        } else {
+            Ok(Transformed::no(LogicalPlan::Filter(Filter::try_new(
+                rewritten.data,
+                filter.input,
+            )?)))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tables::produce_optimized_plan;
+    use crate::{ArroyoSchemaProvider, parse_sql};
+    use crate::tables::Table;
+
+    fn optimize_sql(ddl_and_query: &str) -> LogicalPlan {
+        let mut provider = ArroyoSchemaProvider::new();
+        let stmts = parse_sql(ddl_and_query).unwrap();
+        let mut last = None;
+        for stmt in stmts {
+            if let Some(table) = Table::try_from_statement(&stmt, &provider).unwrap() {
+                provider.insert_table(table);
+            } else {
+                last = Some(produce_optimized_plan(&stmt, &provider).unwrap());
+            }
+        }
+        last.expect("expected a query statement")
+    }
+
+    #[test]
+    fn test_propagate_equijoin_constants_to_both_sides() {
+        let sql = r#"
+        CREATE TABLE a (
+            id BIGINT NOT NULL,
+            val BIGINT
+        ) WITH (
+            connector = 'kafka',
+            bootstrap_servers = 'localhost:9092',
+            topic = 'a',
+            type = 'source',
+            format = 'json'
+        );
+
+        CREATE TABLE b (
+            id BIGINT NOT NULL,
+            score BIGINT
+        ) WITH (
+            connector = 'kafka',
+            bootstrap_servers = 'localhost:9092',
+            topic = 'b',
+            type = 'source',
+            format = 'json'
+        );
+
+        SELECT a.val, b.score
+        FROM a JOIN b ON a.id = b.id
+        WHERE a.id = 42;
+        "#;
+
+        let plan = optimize_sql(sql);
+        let plan_str = format!("{}", plan.display_indent());
+        assert!(
+            plan_str.contains("a.id = Int64(42)") && plan_str.contains("b.id = Int64(42)"),
+            "expected constant filter propagated to both sides of join, got:\n{plan_str}"
+        );
+    }
+
+    #[test]
+    fn test_case_predicate_inversion_and_pushdown() {
+        let sql = r#"
+        CREATE TABLE a (
+            id BIGINT NOT NULL,
+            val BIGINT
+        ) WITH (
+            connector = 'kafka',
+            bootstrap_servers = 'localhost:9092',
+            topic = 'a',
+            type = 'source',
+            format = 'json'
+        );
+
+        SELECT id, val
+        FROM a
+        WHERE CASE WHEN val > 10 THEN 'high' ELSE 'low' END = 'high';
+        "#;
+
+        let plan = optimize_sql(sql);
+        let plan_str = format!("{}", plan.display_indent());
+        assert!(
+            plan_str.contains("a.val > Int64(10)") && !plan_str.contains("CASE"),
+            "expected CASE predicate inverted to a.val > 10, got:\n{plan_str}"
+        );
+    }
+
+    #[test]
+    fn test_not_null_fold_on_non_nullable_column() {
+        let sql = r#"
+        CREATE TABLE a (
+            id BIGINT NOT NULL,
+            val BIGINT
+        ) WITH (
+            connector = 'kafka',
+            bootstrap_servers = 'localhost:9092',
+            topic = 'a',
+            type = 'source',
+            format = 'json'
+        );
+
+        SELECT id, val
+        FROM a
+        WHERE id IS NOT NULL AND val > 5;
+        "#;
+
+        let plan = optimize_sql(sql);
+        let plan_str = format!("{}", plan.display_indent());
+        assert!(
+            !plan_str.contains("IS NOT NULL") && plan_str.contains("a.val > Int64(5)"),
+            "expected id IS NOT NULL to be folded away, got:\n{plan_str}"
+        );
+    }
+}
