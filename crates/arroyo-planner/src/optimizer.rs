@@ -1,10 +1,11 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchemaRef, JoinType, Result, ScalarValue};
 use datafusion::logical_expr::{
-    BinaryExpr, Case, Expr, ExprSchemable, Filter, LogicalPlan, Operator, Projection, lit,
+    BinaryExpr, Case, Expr, ExprSchemable, Filter, LogicalPlan, Operator, Projection, Volatility,
+    lit,
 };
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
@@ -607,6 +608,187 @@ impl OptimizerRule for StreamingOptimizeProjections {
     }
 }
 
+fn is_pure_pushable_expr(expr: &Expr) -> bool {
+    let mut pure = true;
+    let _ = expr.apply(|e| {
+        match e {
+            Expr::ScalarFunction(sf) => {
+                if matches!(sf.func.signature().volatility, Volatility::Volatile)
+                    || matches!(
+                        sf.func.name(),
+                        "tumble" | "hop" | "session" | "unnest" | "metadata" | "row_time"
+                    )
+                {
+                    pure = false;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+            }
+            Expr::AggregateFunction(_)
+            | Expr::WindowFunction(_)
+            | Expr::ScalarSubquery(_)
+            | Expr::Exists(_)
+            | Expr::InSubquery(_)
+            | Expr::Unnest(_)
+            | Expr::Placeholder(_) => {
+                pure = false;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            _ => {}
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    pure
+}
+
+fn substitute_cols_from_projection(
+    expr: &Expr,
+    proj: &Projection,
+) -> Option<Expr> {
+    let mut col_map: HashMap<(Option<String>, String), Expr> = HashMap::new();
+    let mut unqualified_map: HashMap<String, Option<Expr>> = HashMap::new();
+
+    for ((qual, field), proj_expr) in proj.schema.iter().zip(proj.expr.iter()) {
+        let stripped = proj_expr.clone().unalias();
+        let key = (qual.map(|q| q.to_string()), field.name().clone());
+        col_map.insert(key, stripped.clone());
+        unqualified_map
+            .entry(field.name().clone())
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(stripped));
+    }
+
+    let mut failed = false;
+    let rewritten = expr
+        .clone()
+        .transform_up(|e| match e {
+            Expr::Column(c) => {
+                let replacement = if let Some(rel) = &c.relation {
+                    col_map.get(&(Some(rel.to_string()), c.name.clone())).cloned()
+                } else {
+                    unqualified_map
+                        .get(&c.name)
+                        .and_then(|opt| opt.clone())
+                };
+                match replacement {
+                    Some(rep) if is_pure_pushable_expr(&rep) => Ok(Transformed::yes(rep)),
+                    _ => {
+                        failed = true;
+                        Ok(Transformed::no(Expr::Column(c)))
+                    }
+                }
+            }
+            other => Ok(Transformed::no(other)),
+        })
+        .ok()?;
+
+    if failed || !is_pure_pushable_expr(&rewritten.data) {
+        return None;
+    }
+
+    // Verify all referenced columns exist in projection input schema.
+    for col in rewritten.data.column_refs() {
+        if proj.input.schema().qualified_field_from_column(col).is_err() {
+            return None;
+        }
+    }
+    Some(rewritten.data)
+}
+
+/// Post-rewrite filter pushdown & merging (`CypherLean/Optimize/DerivedFlatten.lean` &
+/// `CypherLean/Optimize/ProjPushPrune.lean` `pushFilterIntoDerived_sound`).
+///
+/// After `ArroyoRewriter` inlines views (`TableFromQuery` / `MemoryTable`) and inserts
+/// timestamp/key projections, pushes pure filter conjuncts below `Projection` and
+/// `SubqueryAlias` nodes and merges adjacent `Filter` nodes so rows are filtered before
+/// computing downstream projection expressions.
+pub(crate) fn post_rewrite_pushdown_filters(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let mut current = plan;
+    for _ in 0..8 {
+        let res = current.transform_down(|node| match node {
+            // Merge adjacent Filters: Filter(p1, Filter(p2, input)) -> Filter(p1 AND p2, input)
+            LogicalPlan::Filter(outer) => match outer.input.as_ref() {
+                LogicalPlan::Filter(inner) => {
+                    let combined = outer.predicate.and(inner.predicate.clone());
+                    Ok(Transformed::yes(LogicalPlan::Filter(Filter::try_new(
+                        combined,
+                        inner.input.clone(),
+                    )?)))
+                }
+                LogicalPlan::Projection(proj) => {
+                    let mut pushed = Vec::new();
+                    let mut kept = Vec::new();
+                    for c in split_conjuncts(&outer.predicate) {
+                        if let Some(rewritten) = substitute_cols_from_projection(&c, proj) {
+                            pushed.push(rewritten);
+                        } else {
+                            kept.push(c);
+                        }
+                    }
+                    if pushed.is_empty() {
+                        return Ok(Transformed::no(LogicalPlan::Filter(outer)));
+                    }
+                    let pushed_pred = combine_conjuncts(pushed).expect("non-empty pushed");
+                    let new_input = Arc::new(LogicalPlan::Filter(Filter::try_new(
+                        pushed_pred,
+                        proj.input.clone(),
+                    )?));
+                    let new_proj = LogicalPlan::Projection(Projection::try_new_with_schema(
+                        proj.expr.clone(),
+                        new_input,
+                        proj.schema.clone(),
+                    )?);
+                    let final_plan = if let Some(kept_pred) = combine_conjuncts(kept) {
+                        LogicalPlan::Filter(Filter::try_new(kept_pred, Arc::new(new_proj))?)
+                    } else {
+                        new_proj
+                    };
+                    Ok(Transformed::yes(final_plan))
+                }
+                LogicalPlan::SubqueryAlias(sa) => {
+                    // Rewrite column qualifiers from SubqueryAlias to its input schema.
+                    let mut failed = false;
+                    let rewritten_pred = outer.predicate.clone().transform_up(|e| match e {
+                        Expr::Column(c) => {
+                            if let Ok(idx) = sa.schema.index_of_column(&c) {
+                                let (q, f) = sa.input.schema().qualified_field(idx);
+                                Ok(Transformed::yes(Expr::Column(Column::new(
+                                    q.cloned(),
+                                    f.name(),
+                                ))))
+                            } else {
+                                failed = true;
+                                Ok(Transformed::no(Expr::Column(c)))
+                            }
+                        }
+                        other => Ok(Transformed::no(other)),
+                    })?;
+                    if failed {
+                        return Ok(Transformed::no(LogicalPlan::Filter(outer)));
+                    }
+                    let new_input = Arc::new(LogicalPlan::Filter(Filter::try_new(
+                        rewritten_pred.data,
+                        sa.input.clone(),
+                    )?));
+                    let new_sa = LogicalPlan::SubqueryAlias(
+                        datafusion::logical_expr::SubqueryAlias::try_new(
+                            new_input,
+                            sa.alias.clone(),
+                        )?,
+                    );
+                    Ok(Transformed::yes(new_sa))
+                }
+                _ => Ok(Transformed::no(LogicalPlan::Filter(outer))),
+            },
+            other => Ok(Transformed::no(other)),
+        })?;
+        current = res.data;
+        if !res.transformed {
+            break;
+        }
+    }
+    Ok(current)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -828,6 +1010,61 @@ mod projection_tests {
         assert!(
             !has_unused,
             "expected unused_col to be pruned from shuffle edges"
+        );
+    }
+}
+
+#[cfg(test)]
+mod post_rewrite_tests {
+    use crate::tables::{Insert, Table};
+    use crate::{ArroyoSchemaProvider, parse_sql, rewrite_plan};
+
+    #[test]
+    fn test_filter_pushed_below_view_projection() {
+        let sql = r#"
+        CREATE TABLE events (
+            id BIGINT NOT NULL,
+            val BIGINT NOT NULL
+        ) WITH (
+            connector = 'kafka',
+            bootstrap_servers = 'localhost:9092',
+            topic = 'events',
+            type = 'source',
+            format = 'json'
+        );
+
+        CREATE VIEW doubled AS
+        SELECT id, val * 2 AS doubled_val FROM events;
+
+        SELECT id, doubled_val FROM doubled WHERE id = 7;
+        "#;
+
+        let mut provider = ArroyoSchemaProvider::new();
+        let stmts = parse_sql(sql).unwrap();
+        let mut final_plan = None;
+        for stmt in stmts {
+            if let Some(table) = Table::try_from_statement(&stmt, &provider).unwrap() {
+                provider.insert_table(table);
+            } else {
+                let insert = Insert::try_from_statement(&stmt, &mut provider).unwrap();
+                let lp = match insert {
+                    Insert::Anonymous { logical_plan } => logical_plan,
+                    Insert::InsertQuery { logical_plan, .. } => logical_plan,
+                };
+                final_plan = Some(rewrite_plan(lp, &provider).unwrap());
+            }
+        }
+        let plan_str = format!("{}", final_plan.unwrap().display_indent());
+        // The Filter(id = 7) should now sit directly above RemoteTableExtension (below the
+        // view alias Projection), rather than above the outer Projection.
+        let filter_pos = plan_str.find("Filter:").expect("expected Filter in plan");
+        let remote_pos = plan_str
+            .find("RemoteTableExtension")
+            .expect("expected RemoteTableExtension in plan");
+        let proj_positions: Vec<_> = plan_str.match_indices("Projection:").map(|(i, _)| i).collect();
+        assert!(
+            proj_positions.iter().any(|&p| p < filter_pos) && filter_pos < remote_pos,
+            "expected Filter pushed below view Projection and above RemoteTableExtension, got:\n{plan_str}"
         );
     }
 }

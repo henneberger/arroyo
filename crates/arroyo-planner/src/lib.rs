@@ -749,14 +749,15 @@ pub fn rewrite_plan(
     let rewritten_plan = plan
         .rewrite_with_subqueries(&mut ArroyoRewriter { schema_provider })?
         .data
-        .rewrite_with_subqueries(&mut UnnestRewriter {})?;
+        .rewrite_with_subqueries(&mut UnnestRewriter {})?
+        .data;
+
+    let rewritten_plan = optimizer::post_rewrite_pushdown_filters(rewritten_plan)?;
 
     // check for window functions
-    rewritten_plan
-        .data
-        .visit_with_subqueries(&mut TimeWindowUdfChecker {})?;
+    rewritten_plan.visit_with_subqueries(&mut TimeWindowUdfChecker {})?;
 
-    Ok(rewritten_plan.data)
+    Ok(rewritten_plan)
 }
 
 fn build_sink_inputs(extensions: &[LogicalPlan]) -> HashMap<NamedNode, Vec<LogicalPlan>> {
