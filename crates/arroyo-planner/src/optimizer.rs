@@ -1837,6 +1837,187 @@ impl OptimizerRule for SimplifyAndDeduplicateAggregates {
     }
 }
 
+/// Multi-way streaming join reordering and outer-join right-side filter pushdown
+/// (`CypherLean/Optimize/JoinOrder.lean`, `LeftJoinPushdown.lean`, `StreamStatOpt.lean`
+/// `threeWayJoin_assoc_eq`).
+///
+/// 1. For `LEFT JOIN` (`RIGHT JOIN`) with non-equi `join.filter` conjuncts referencing only
+///    the right (left) input, pushes those conjuncts into a `Filter` on the right (left) input
+///    before buffering join state.
+/// 2. For a left-deep 3-way `Inner` equijoin `(A ⋈ B) ⋈ C` where `C` is filtered, `B` is
+///    unfiltered, `C` joins solely against `A`, and neither `B` nor `C` is a lookup table,
+///    reorders to `(A ⋈ C) ⋈ B` (preserving output column order via `Projection`) to shrink
+///    intermediate streaming join state.
+#[derive(Debug)]
+pub struct OptimizeStreamingJoins {
+    lookup_tables: HashSet<UniCase<String>>,
+}
+
+impl OptimizeStreamingJoins {
+    pub fn new(schema_provider: &ArroyoSchemaProvider) -> Self {
+        let lookup_tables = schema_provider
+            .tables()
+            .iter()
+            .filter_map(|(name, t)| matches!(t, Table::LookupTable(_)).then(|| name.clone()))
+            .collect();
+        Self { lookup_tables }
+    }
+
+    fn has_lookup(&self, plan: &LogicalPlan) -> bool {
+        if self.lookup_tables.is_empty() {
+            return false;
+        }
+        plan.exists(|p| {
+            Ok(matches!(
+                p,
+                LogicalPlan::TableScan(ts)
+                    if self.lookup_tables.contains(&UniCase::new(ts.table_name.table().to_string()))
+            ))
+        })
+        .unwrap_or(false)
+    }
+}
+
+fn plan_has_filter(plan: &LogicalPlan) -> bool {
+    plan.exists(|p| Ok(matches!(p, LogicalPlan::Filter(_))))
+        .unwrap_or(false)
+}
+
+fn expr_uses_only_schema(expr: &Expr, schema: &DFSchemaRef) -> bool {
+    let refs = expr.column_refs();
+    !refs.is_empty()
+        && refs
+            .iter()
+            .all(|c| schema.qualified_field_from_column(c).is_ok())
+}
+
+impl OptimizerRule for OptimizeStreamingJoins {
+    fn name(&self) -> &str {
+        "arroyo_optimize_streaming_joins"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
+    }
+
+    fn supports_rewrite(&self) -> bool {
+        true
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        _config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let LogicalPlan::Join(mut join) = plan else {
+            return Ok(Transformed::no(plan));
+        };
+
+        // 1. LeftJoinPushdown / RightJoinPushdown on join.filter conjuncts.
+        if let Some(filter_expr) = join.filter.clone()
+            && matches!(join.join_type, JoinType::Left | JoinType::Right)
+            && !self.has_lookup(&join.right)
+        {
+            let target_is_right = join.join_type == JoinType::Left;
+            let target_schema = if target_is_right {
+                join.right.schema()
+            } else {
+                join.left.schema()
+            };
+            let mut pushed = Vec::new();
+            let mut kept = Vec::new();
+            for c in split_conjuncts(&filter_expr) {
+                if is_pure_pushable_expr(&c) && expr_uses_only_schema(&c, target_schema) {
+                    pushed.push(c);
+                } else {
+                    kept.push(c);
+                }
+            }
+            if !pushed.is_empty() {
+                let pushed_pred = combine_conjuncts(pushed).expect("non-empty pushed");
+                if target_is_right {
+                    join.right = Arc::new(LogicalPlan::Filter(Filter::try_new(
+                        pushed_pred,
+                        join.right,
+                    )?));
+                } else {
+                    join.left = Arc::new(LogicalPlan::Filter(Filter::try_new(
+                        pushed_pred,
+                        join.left,
+                    )?));
+                }
+                join.filter = combine_conjuncts(kept);
+                return Ok(Transformed::yes(LogicalPlan::Join(join)));
+            }
+        }
+
+        // 2. Filtered-first 3-way Inner equijoin reordering: (A ⋈ B) ⋈ C -> (A ⋈ C) ⋈ B
+        if join.join_type == JoinType::Inner
+            && join.filter.is_none()
+            && !join.on.is_empty()
+            && !self.has_lookup(&join.right)
+            && plan_has_filter(&join.right)
+            && let LogicalPlan::Join(inner) = join.left.as_ref()
+            && inner.join_type == JoinType::Inner
+            && inner.filter.is_none()
+            && !inner.on.is_empty()
+            && !self.has_lookup(&inner.right)
+            && !plan_has_filter(&inner.right)
+        {
+            let a = &inner.left;
+            let b = &inner.right;
+            let c = &join.right;
+
+            // Every left-side equijoin expression in outer.on must reference only A's columns.
+            let outer_joins_only_a = join.on.iter().all(|(l_expr, _)| {
+                let refs = l_expr.column_refs();
+                !refs.is_empty()
+                    && refs
+                        .iter()
+                        .all(|col| a.schema().qualified_field_from_column(col).is_ok())
+            });
+
+            if outer_joins_only_a {
+                let orig_schema = join.schema.clone();
+                let a_join_c = LogicalPlan::Join(Join::try_new(
+                    a.clone(),
+                    c.clone(),
+                    join.on.clone(),
+                    None,
+                    JoinType::Inner,
+                    join.join_constraint,
+                    join.null_equality,
+                    join.null_aware,
+                )?);
+                let reordered = LogicalPlan::Join(Join::try_new(
+                    Arc::new(a_join_c),
+                    b.clone(),
+                    inner.on.clone(),
+                    None,
+                    JoinType::Inner,
+                    inner.join_constraint,
+                    inner.null_equality,
+                    inner.null_aware,
+                )?);
+
+                // Restore original column order (A, B, C) via Projection.
+                let proj_exprs: Vec<Expr> = orig_schema
+                    .iter()
+                    .map(|(q, f)| Expr::Column(Column::new(q.cloned(), f.name())))
+                    .collect();
+                let projected = LogicalPlan::Projection(Projection::try_new_with_schema(
+                    proj_exprs,
+                    Arc::new(reordered),
+                    orig_schema,
+                )?);
+                return Ok(Transformed::yes(projected));
+            }
+        }
+
+        Ok(Transformed::no(LogicalPlan::Join(join)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2522,6 +2703,55 @@ mod agg_simplify_tests {
             plan_str.contains("aggr=[[count(Int64(1))]]")
                 && !plan_str.contains("non_null_id"),
             "expected COUNT(non_null_id) simplified to COUNT(1), deduped, and pruned, got:\n{plan_str}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod join_opt_tests {
+    use crate::tables::{Table, produce_optimized_plan};
+    use crate::{ArroyoSchemaProvider, parse_sql};
+    use datafusion::logical_expr::LogicalPlan;
+
+    fn optimize_sql(ddl_and_query: &str) -> LogicalPlan {
+        let mut provider = ArroyoSchemaProvider::new();
+        let stmts = parse_sql(ddl_and_query).unwrap();
+        let mut last = None;
+        for stmt in stmts {
+            if let Some(table) = Table::try_from_statement(&stmt, &provider).unwrap() {
+                provider.insert_table(table);
+            } else {
+                last = Some(produce_optimized_plan(&stmt, &provider).unwrap());
+            }
+        }
+        last.expect("expected a query statement")
+    }
+
+    #[test]
+    fn test_three_way_join_reorders_filtered_stream_earlier() {
+        let sql = r#"
+        CREATE TABLE a (id BIGINT NOT NULL, v1 BIGINT)
+        WITH (connector = 'kafka', bootstrap_servers = 'localhost:9092', topic = 'a', type = 'source', format = 'json');
+        CREATE TABLE b (id BIGINT NOT NULL, v2 BIGINT)
+        WITH (connector = 'kafka', bootstrap_servers = 'localhost:9092', topic = 'b', type = 'source', format = 'json');
+        CREATE TABLE c (id BIGINT NOT NULL, flag BIGINT)
+        WITH (connector = 'kafka', bootstrap_servers = 'localhost:9092', topic = 'c', type = 'source', format = 'json');
+
+        SELECT a.v1, b.v2, c.flag
+        FROM a
+        JOIN b ON a.id = b.id
+        JOIN c ON a.id = c.id
+        WHERE c.flag = 1;
+        "#;
+
+        let plan = optimize_sql(sql);
+        let plan_str = format!("{}", plan.display_indent());
+        // Filtered stream `c` should now be joined with `a` BEFORE unfiltered `b`.
+        let c_pos = plan_str.find("TableScan: c").expect("c scan");
+        let b_pos = plan_str.find("TableScan: b").expect("b scan");
+        assert!(
+            c_pos < b_pos,
+            "expected filtered stream c joined with a before unfiltered b, got:\n{plan_str}"
         );
     }
 }

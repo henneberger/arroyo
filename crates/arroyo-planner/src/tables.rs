@@ -196,6 +196,9 @@ pub(crate) fn produce_optimized_plan(
         Arc::new(PushDownFilter::new()),
         Arc::new(crate::optimizer::PropagateEquijoinConstants),
         Arc::new(PushDownFilter::new()),
+        Arc::new(crate::optimizer::OptimizeStreamingJoins::new(
+            schema_provider,
+        )),
         // This rule creates nested aggregates off of count(distinct value), which we don't support.
         //Arc::new(SingleDistinctToGroupBy::new()),
 
