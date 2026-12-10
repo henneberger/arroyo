@@ -327,6 +327,10 @@ impl ArroyoSchemaProvider {
         self.tables.get_mut(&UniCase::new(table_name.into()))
     }
 
+    pub(crate) fn tables(&self) -> &HashMap<UniCase<String>, Table> {
+        &self.tables
+    }
+
     pub fn add_rust_udf(&mut self, body: &str, url: &str) -> anyhow::Result<String> {
         let parsed = ParsedUdfFile::try_parse(body)?;
 

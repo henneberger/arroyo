@@ -1,12 +1,17 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchemaRef, JoinType, Result, ScalarValue};
 use datafusion::logical_expr::{
-    BinaryExpr, Case, Expr, ExprSchemable, Filter, LogicalPlan, Operator, lit,
+    BinaryExpr, Case, Expr, ExprSchemable, Filter, LogicalPlan, Operator, Projection, lit,
 };
+use datafusion::optimizer::optimize_projections::OptimizeProjections;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
+use unicase::UniCase;
+
+use crate::ArroyoSchemaProvider;
+use crate::tables::{FieldSpec, Table};
 
 /// Split a boolean expression on top-level `AND` into conjuncts.
 pub(crate) fn split_conjuncts(expr: &Expr) -> Vec<Expr> {
@@ -421,6 +426,187 @@ impl OptimizerRule for SimplifyStreamingPredicates {
     }
 }
 
+#[derive(Debug, Clone)]
+enum RequiredScanCols {
+    /// Keep all columns on the TableScan (e.g. updating tables or memory tables).
+    All,
+    /// Ensure at least these column indices remain in the TableScan projection
+    /// (e.g. watermark / event-time columns needed by SourceRewriter / WatermarkNode).
+    Indices(Vec<usize>),
+}
+
+/// Timestamp- and streaming-safe column pruning (`CypherLean/Materialize/StreamStateOpt.lean`
+/// `joinStatePrune_sound`, `CypherLean/Optimize/ColumnPrune.lean`).
+///
+/// Runs DataFusion's `OptimizeProjections` to prune unused columns across joins, aggregates,
+/// unions, and scans, while preserving columns required by Arroyo's streaming rewriters
+/// (watermark fields, virtual watermark dependencies, updating/memory table schemas, and
+/// lookup table schemas).
+#[derive(Debug)]
+pub struct StreamingOptimizeProjections {
+    required_cols: HashMap<UniCase<String>, RequiredScanCols>,
+    lookup_tables: HashSet<UniCase<String>>,
+}
+
+impl StreamingOptimizeProjections {
+    pub fn new(schema_provider: &ArroyoSchemaProvider) -> Self {
+        let mut required_cols = HashMap::new();
+        let mut lookup_tables = HashSet::new();
+
+        for (name, table) in schema_provider.tables() {
+            match table {
+                Table::ConnectorTable(ct) => {
+                    if ct.is_updating() {
+                        required_cols.insert(name.clone(), RequiredScanCols::All);
+                        continue;
+                    }
+                    let mut needed = BTreeSet::new();
+                    let mut add_field_and_deps = |field_name: &str| {
+                        if let Some((idx, spec)) = ct
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, f)| f.field().name() == field_name)
+                        {
+                            needed.insert(idx);
+                            if let FieldSpec::Virtual { expression, .. } = spec {
+                                for col in expression.column_refs() {
+                                    if let Some(dep_idx) = ct
+                                        .fields
+                                        .iter()
+                                        .position(|f| f.field().name() == &col.name)
+                                    {
+                                        needed.insert(dep_idx);
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    if let Some(wm) = &ct.watermark_field {
+                        add_field_and_deps(wm);
+                    }
+                    if let Some(et) = &ct.event_time_field {
+                        add_field_and_deps(et);
+                    }
+                    if !needed.is_empty() {
+                        required_cols.insert(
+                            name.clone(),
+                            RequiredScanCols::Indices(needed.into_iter().collect()),
+                        );
+                    }
+                }
+                Table::MemoryTable { .. } | Table::TableFromQuery { .. } => {
+                    required_cols.insert(name.clone(), RequiredScanCols::All);
+                }
+                Table::LookupTable(_) => {
+                    lookup_tables.insert(name.clone());
+                }
+                Table::PreviewSink { .. } => {}
+            }
+        }
+
+        Self {
+            required_cols,
+            lookup_tables,
+        }
+    }
+
+    fn plan_has_lookup_table(&self, plan: &LogicalPlan) -> bool {
+        if self.lookup_tables.is_empty() {
+            return false;
+        }
+        plan.exists(|p| {
+            Ok(matches!(
+                p,
+                LogicalPlan::TableScan(ts)
+                    if self.lookup_tables.contains(&UniCase::new(ts.table_name.table().to_string()))
+            ))
+        })
+        .unwrap_or(false)
+    }
+
+    /// Restore any streaming-required columns that `OptimizeProjections` pruned from a
+    /// `TableScan`, wrapping the scan in a `Projection` back to the pruned schema so
+    /// downstream joins/aggregates still operate on the narrower width.
+    fn restore_required_scan_cols(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
+        let transformed = plan.transform_up(|node| {
+            let LogicalPlan::TableScan(mut ts) = node else {
+                return Ok(Transformed::no(node));
+            };
+            let key = UniCase::new(ts.table_name.table().to_string());
+            let Some(req) = self.required_cols.get(&key) else {
+                return Ok(Transformed::no(LogicalPlan::TableScan(ts)));
+            };
+            let Some(current_proj) = ts.projection.clone() else {
+                return Ok(Transformed::no(LogicalPlan::TableScan(ts)));
+            };
+
+            let new_proj: Option<Vec<usize>> = match req {
+                RequiredScanCols::All => None,
+                RequiredScanCols::Indices(indices) => {
+                    if indices.iter().all(|i| current_proj.contains(i)) {
+                        return Ok(Transformed::no(LogicalPlan::TableScan(ts)));
+                    }
+                    let mut merged: BTreeSet<usize> = current_proj.iter().copied().collect();
+                    merged.extend(indices.iter().copied());
+                    Some(merged.into_iter().collect())
+                }
+            };
+
+            let target_schema = ts.projected_schema.clone();
+            let proj_exprs: Vec<Expr> = target_schema
+                .iter()
+                .map(|(q, f)| Expr::Column(Column::new(q.cloned(), f.name())))
+                .collect();
+
+            ts.projection = new_proj;
+            let restored_scan = LogicalPlan::TableScan(datafusion::logical_expr::TableScan::try_new(
+                ts.table_name,
+                ts.source,
+                ts.projection,
+                ts.filters,
+                ts.fetch,
+            )?);
+
+            let wrapped = LogicalPlan::Projection(Projection::try_new_with_schema(
+                proj_exprs,
+                Arc::new(restored_scan),
+                target_schema,
+            )?);
+            Ok(Transformed::yes(wrapped))
+        })?;
+        Ok(transformed.data)
+    }
+}
+
+impl OptimizerRule for StreamingOptimizeProjections {
+    fn name(&self) -> &str {
+        "arroyo_streaming_optimize_projections"
+    }
+
+    fn supports_rewrite(&self) -> bool {
+        true
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        // LookupJoin expects LookupSource directly on the right side of the join without
+        // intermediate projections or schema narrowing, so skip when a lookup table is present.
+        if self.plan_has_lookup_table(&plan) {
+            return Ok(Transformed::no(plan));
+        }
+        let optimized = OptimizeProjections::new().rewrite(plan, config)?;
+        if !optimized.transformed {
+            return Ok(optimized);
+        }
+        let restored = self.restore_required_scan_cols(optimized.data)?;
+        Ok(Transformed::yes(restored))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,6 +717,117 @@ mod tests {
         assert!(
             !plan_str.contains("IS NOT NULL") && plan_str.contains("a.val > Int64(5)"),
             "expected id IS NOT NULL to be folded away, got:\n{plan_str}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use crate::tables::{Table, produce_optimized_plan};
+    use crate::{ArroyoSchemaProvider, SqlConfig, parse_and_get_program, parse_sql};
+
+    fn optimize_sql(ddl_and_query: &str) -> LogicalPlan {
+        let mut provider = ArroyoSchemaProvider::new();
+        let stmts = parse_sql(ddl_and_query).unwrap();
+        let mut last = None;
+        for stmt in stmts {
+            if let Some(table) = Table::try_from_statement(&stmt, &provider).unwrap() {
+                provider.insert_table(table);
+            } else {
+                last = Some(produce_optimized_plan(&stmt, &provider).unwrap());
+            }
+        }
+        last.expect("expected a query statement")
+    }
+
+    #[test]
+    fn test_join_state_width_pruning() {
+        let sql = r#"
+        CREATE TABLE orders (
+            id BIGINT NOT NULL,
+            customer_id BIGINT NOT NULL,
+            unused_payload1 TEXT,
+            unused_payload2 TEXT,
+            amount BIGINT
+        ) WITH (
+            connector = 'kafka',
+            bootstrap_servers = 'localhost:9092',
+            topic = 'orders',
+            type = 'source',
+            format = 'json'
+        );
+
+        CREATE TABLE customers (
+            id BIGINT NOT NULL,
+            name TEXT,
+            unused_bio TEXT,
+            unused_notes TEXT
+        ) WITH (
+            connector = 'kafka',
+            bootstrap_servers = 'localhost:9092',
+            topic = 'customers',
+            type = 'source',
+            format = 'json'
+        );
+
+        SELECT orders.amount, customers.name
+        FROM orders JOIN customers ON orders.customer_id = customers.id;
+        "#;
+
+        let plan = optimize_sql(sql);
+        let plan_str = format!("{}", plan.display_indent());
+        assert!(
+            !plan_str.contains("unused_payload1")
+                && !plan_str.contains("unused_payload2")
+                && !plan_str.contains("unused_bio")
+                && !plan_str.contains("unused_notes"),
+            "expected unused columns pruned before join, got:\n{plan_str}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_watermark_column_preserved_while_pruning_unused_cols() {
+        let sql = r#"
+        CREATE TABLE events (
+            id BIGINT NOT NULL,
+            ts TIMESTAMP NOT NULL,
+            unused_col TEXT,
+            WATERMARK FOR ts AS ts - INTERVAL '5 seconds'
+        ) WITH (
+            connector = 'kafka',
+            bootstrap_servers = 'localhost:9092',
+            topic = 'events',
+            type = 'source',
+            format = 'json',
+            event_time_field = 'ts'
+        );
+
+        SELECT id, COUNT(*) FROM events GROUP BY id, tumble(INTERVAL '1 minute');
+        "#;
+
+        // Must plan cleanly end-to-end even though `ts` is not selected in the query,
+        // and `unused_col` should be pruned from the shuffle edge into the aggregate.
+        let compiled = parse_and_get_program(sql, ArroyoSchemaProvider::new(), SqlConfig::default())
+            .await
+            .unwrap();
+        let shuffle_edges: Vec<_> = compiled
+            .program
+            .graph
+            .edge_weights()
+            .filter(|e| e.edge_type == arroyo_datastream::logical::LogicalEdgeType::Shuffle)
+            .collect();
+        assert!(!shuffle_edges.is_empty(), "expected shuffle edge");
+        let has_unused = shuffle_edges.iter().any(|e| {
+            e.schema
+                .schema
+                .fields()
+                .iter()
+                .any(|f| f.name() == "unused_col")
+        });
+        assert!(
+            !has_unused,
+            "expected unused_col to be pruned from shuffle edges"
         );
     }
 }

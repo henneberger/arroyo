@@ -203,8 +203,9 @@ pub(crate) fn produce_optimized_plan(
         Arc::new(CommonSubexprEliminate::new()),
         Arc::new(ExtractLeafExpressions::new()),
         Arc::new(PushDownLeafProjections::new()),
-        // This rule can drop event time calculation fields if they aren't used elsewhere.
-        //Arc::new(OptimizeProjections::new()),
+        Arc::new(crate::optimizer::StreamingOptimizeProjections::new(
+            schema_provider,
+        )),
     ];
 
     let optimizer = Optimizer::with_rules(rules);
