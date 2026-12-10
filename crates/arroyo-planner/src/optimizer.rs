@@ -122,6 +122,81 @@ fn resolve_column(plan: &LogicalPlan, col: &Column) -> Option<Column> {
         .map(|(q, f)| Column::new(q.cloned(), f.name()))
 }
 
+/// Inline single-consumer `CREATE VIEW` definitions before logical optimization
+/// (`CypherLean/Optimize/DerivedFlatten.lean`, `CteOpt.lean`).
+///
+/// Replaces `TableScan(view)` with `SubqueryAlias(view, raw_plan)` when the view is
+/// referenced only once across the SQL program and shares the same `updating_ttl`,
+/// allowing all downstream DataFusion rules (filter pushdown, column pruning, equijoin
+/// constant propagation, lookup pre-agg pushdown) to optimize through the view boundary.
+#[derive(Debug)]
+pub struct InlineSingleUseViews {
+    views: HashMap<UniCase<String>, LogicalPlan>,
+}
+
+impl InlineSingleUseViews {
+    pub fn new(schema_provider: &ArroyoSchemaProvider) -> Self {
+        let mut views = HashMap::new();
+        for (name, table) in schema_provider.tables() {
+            if schema_provider.single_use_views.contains(name)
+                && let Table::TableFromQuery {
+                    raw_plan: Some(raw),
+                    ttl,
+                    ..
+                } = table
+                && *ttl == schema_provider.planning_options.ttl
+            {
+                views.insert(name.clone(), raw.clone());
+            }
+        }
+        Self { views }
+    }
+}
+
+impl OptimizerRule for InlineSingleUseViews {
+    fn name(&self) -> &str {
+        "arroyo_inline_single_use_views"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::TopDown)
+    }
+
+    fn supports_rewrite(&self) -> bool {
+        true
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        _config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        if self.views.is_empty() {
+            return Ok(Transformed::no(plan));
+        }
+        let LogicalPlan::TableScan(ts) = plan else {
+            return Ok(Transformed::no(plan));
+        };
+        if ts.projection.is_some() || !ts.filters.is_empty() || ts.fetch.is_some() {
+            return Ok(Transformed::no(LogicalPlan::TableScan(ts)));
+        }
+        let key = UniCase::new(ts.table_name.table().to_string());
+        let Some(raw_plan) = self.views.get(&key) else {
+            return Ok(Transformed::no(LogicalPlan::TableScan(ts)));
+        };
+        let aliased = LogicalPlan::SubqueryAlias(
+            datafusion::logical_expr::SubqueryAlias::try_new(
+                Arc::new(raw_plan.clone()),
+                ts.table_name.clone(),
+            )?,
+        );
+        if aliased.schema().fields().len() != ts.projected_schema.fields().len() {
+            return Ok(Transformed::no(LogicalPlan::TableScan(ts)));
+        }
+        Ok(Transformed::yes(aliased))
+    }
+}
+
 /// Equivalence-class constant propagation (`CypherLean/Optimize/ConstProp.lean`).
 ///
 /// 1. Within a `Filter`, propagates `a = b AND a = c` (non-null literal `c`) to also
@@ -2091,5 +2166,54 @@ mod window_topn_tests {
         "#;
 
         assert_eq!(get_window_sort_fetch(sql), None);
+    }
+}
+
+#[cfg(test)]
+mod view_inlining_tests {
+    use crate::{ArroyoSchemaProvider, SqlConfig, parse_and_get_program};
+
+    #[tokio::test]
+    async fn test_single_use_view_inlined_and_prunes_unused_columns() {
+        let sql = r#"
+        CREATE TABLE events (
+            id BIGINT NOT NULL,
+            val BIGINT NOT NULL,
+            unused_wide_col TEXT
+        ) WITH (
+            connector = 'kafka',
+            bootstrap_servers = 'localhost:9092',
+            topic = 'events',
+            type = 'source',
+            format = 'json'
+        );
+
+        CREATE VIEW v AS SELECT id, val, unused_wide_col FROM events;
+
+        SELECT id, SUM(val) FROM v WHERE id > 10 GROUP BY id, tumble(INTERVAL '1 minute');
+        "#;
+
+        let compiled = parse_and_get_program(sql, ArroyoSchemaProvider::new(), SqlConfig::default())
+            .await
+            .unwrap();
+
+        // Because `v` was inlined before OptimizeProjections, `unused_wide_col` must be
+        // pruned from all shuffle edges!
+        let shuffle_has_unused = compiled
+            .program
+            .graph
+            .edge_weights()
+            .filter(|e| e.edge_type == arroyo_datastream::logical::LogicalEdgeType::Shuffle)
+            .any(|e| {
+                e.schema
+                    .schema
+                    .fields()
+                    .iter()
+                    .any(|f| f.name() == "unused_wide_col")
+            });
+        assert!(
+            !shuffle_has_unused,
+            "expected unused_wide_col to be pruned through inlined single-use view"
+        );
     }
 }

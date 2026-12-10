@@ -131,6 +131,7 @@ pub struct ArroyoSchemaProvider {
     pub expr_planners: Vec<Arc<dyn ExprPlanner>>,
     pub planning_options: PlanningOptions,
     pub analyzer: Analyzer,
+    pub(crate) single_use_views: HashSet<UniCase<String>>,
 }
 
 pub fn register_functions(registry: &mut dyn FunctionRegistry) {
@@ -913,8 +914,42 @@ pub async fn parse_and_get_arrow_program(
         .with_physical_optimizer_rules(vec![])
         .build();
 
+    let statements = parse_sql(&query)?;
+
+    // Count relation references across all statements to identify single-use views
+    // that can be safely inlined before logical optimization without duplicating work.
+    let mut ref_counts: HashMap<UniCase<String>, usize> = HashMap::new();
+    let mut view_names: HashSet<UniCase<String>> = HashSet::new();
+    for statement in &statements {
+        match statement {
+            Statement::CreateView(cv) => {
+                if let Some(ident) = cv.name.0.last() {
+                    view_names.insert(UniCase::new(ident.to_string()));
+                }
+                let _ = sqlparser::ast::visit_relations(&cv.query, |rel| {
+                    if let Some(ident) = rel.0.last() {
+                        *ref_counts.entry(UniCase::new(ident.to_string())).or_insert(0) += 1;
+                    }
+                    std::ops::ControlFlow::<()>::Continue(())
+                });
+            }
+            other => {
+                let _ = sqlparser::ast::visit_relations(other, |rel| {
+                    if let Some(ident) = rel.0.last() {
+                        *ref_counts.entry(UniCase::new(ident.to_string())).or_insert(0) += 1;
+                    }
+                    std::ops::ControlFlow::<()>::Continue(())
+                });
+            }
+        }
+    }
+    schema_provider.single_use_views = view_names
+        .into_iter()
+        .filter(|name| ref_counts.get(name).copied().unwrap_or(0) == 1)
+        .collect();
+
     let mut inserts = vec![];
-    for statement in parse_sql(&query)? {
+    for statement in statements {
         if try_handle_set_variable(&statement, &mut schema_provider)? {
             continue;
         }

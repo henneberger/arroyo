@@ -321,6 +321,7 @@ impl TreeNodeRewriter for SourceRewriter<'_> {
             Table::TableFromQuery {
                 name: _,
                 logical_plan,
+                ..
             } => self.mutate_table_from_query(&table_scan, logical_plan),
             Table::PreviewSink { .. } => Err(DataFusionError::Plan(
                 "can't select from a preview sink".to_string(),

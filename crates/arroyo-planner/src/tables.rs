@@ -168,6 +168,7 @@ pub(crate) fn produce_optimized_plan(
     )?;
 
     let rules: Vec<Arc<dyn OptimizerRule + Send + Sync>> = vec![
+        Arc::new(crate::optimizer::InlineSingleUseViews::new(schema_provider)),
         Arc::new(RewriteSetComparison::new()),
         Arc::new(OptimizeUnions::new()),
         Arc::new(UnionsToFilter::new()),
@@ -613,6 +614,10 @@ pub enum Table {
     TableFromQuery {
         name: String,
         logical_plan: LogicalPlan,
+        /// Unrewritten logical plan before `RemoteTableExtension`, used to inline
+        /// single-consumer views prior to logical optimization.
+        raw_plan: Option<LogicalPlan>,
+        ttl: Duration,
     },
     PreviewSink {
         logical_plan: LogicalPlan,
@@ -944,6 +949,8 @@ impl Table {
                         logical_plan: LogicalPlan::Extension(Extension {
                             node: Arc::new(remote_extension),
                         }),
+                        raw_plan: Some(input.as_ref().clone()),
+                        ttl: schema_provider.planning_options.ttl,
                     }))
                 }
                 _ => Ok(None),
