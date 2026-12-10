@@ -5,8 +5,8 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchemaRef, JoinType, Result, ScalarValue};
 use datafusion::functions_aggregate::expr_fn::{max, min, sum};
 use datafusion::logical_expr::{
-    Aggregate, BinaryExpr, Case, Distinct, Expr, ExprSchemable, Filter, Join, LogicalPlan,
-    Operator, Projection, Volatility, lit,
+    Aggregate, BinaryExpr, Case, Distinct, Expr, ExprSchemable, Extension, Filter, Join,
+    LogicalPlan, Operator, Projection, Sort, Volatility, Window, WindowFunctionDefinition, lit,
 };
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
@@ -1354,6 +1354,217 @@ impl OptimizerRule for PushPreAggBelowLookupJoin {
     }
 }
 
+fn scalar_as_non_neg_usize(sv: &ScalarValue) -> Option<usize> {
+    match sv {
+        ScalarValue::Int8(Some(v)) if *v >= 0 => Some(*v as usize),
+        ScalarValue::Int16(Some(v)) if *v >= 0 => Some(*v as usize),
+        ScalarValue::Int32(Some(v)) if *v >= 0 => Some(*v as usize),
+        ScalarValue::Int64(Some(v)) if *v >= 0 => Some(*v as usize),
+        ScalarValue::UInt8(Some(v)) => Some(*v as usize),
+        ScalarValue::UInt16(Some(v)) => Some(*v as usize),
+        ScalarValue::UInt32(Some(v)) => Some(*v as usize),
+        ScalarValue::UInt64(Some(v)) => usize::try_from(*v).ok(),
+        _ => None,
+    }
+}
+
+/// Extract an upper bound `fetch` on a `ROW_NUMBER()` column `target_col` from a `Filter`
+/// predicate (`target_col <= k`, `target_col < k`, `target_col = k`, or reversed).
+fn extract_row_number_upper_bound(predicate: &Expr, target_col: &Column) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for conjunct in split_conjuncts(predicate) {
+        let Expr::BinaryExpr(BinaryExpr { left, op, right }) = conjunct else {
+            continue;
+        };
+        let bound = match (left.as_ref(), op, right.as_ref()) {
+            (Expr::Column(c), Operator::LtEq | Operator::Eq, Expr::Literal(sv, _))
+                if c.name == target_col.name =>
+            {
+                scalar_as_non_neg_usize(sv)
+            }
+            (Expr::Column(c), Operator::Lt, Expr::Literal(sv, _)) if c.name == target_col.name => {
+                scalar_as_non_neg_usize(sv).map(|v| v.saturating_sub(1))
+            }
+            (Expr::Literal(sv, _), Operator::GtEq | Operator::Eq, Expr::Column(c))
+                if c.name == target_col.name =>
+            {
+                scalar_as_non_neg_usize(sv)
+            }
+            (Expr::Literal(sv, _), Operator::Gt, Expr::Column(c)) if c.name == target_col.name => {
+                scalar_as_non_neg_usize(sv).map(|v| v.saturating_sub(1))
+            }
+            _ => None,
+        };
+        if let Some(b) = bound {
+            best = Some(best.map_or(b, |prev| prev.min(b)));
+        }
+    }
+    best
+}
+
+fn is_row_number_window(window: &Window) -> Option<Column> {
+    if window.window_expr.len() != 1 {
+        return None;
+    }
+    let expr = window.window_expr[0].clone().unalias();
+    let Expr::WindowFunction(wf) = expr else {
+        return None;
+    };
+    let is_row_num = match &wf.fun {
+        WindowFunctionDefinition::WindowUDF(udf) => udf.name().eq_ignore_ascii_case("row_number"),
+        _ => false,
+    };
+    if !is_row_num {
+        return None;
+    }
+    // Window's output schema appends the window_expr column at the end.
+    let (q, f) = window
+        .schema
+        .qualified_field(window.schema.fields().len() - 1);
+    Some(Column::new(q.cloned(), f.name()))
+}
+
+/// Trace a `WindowFunctionExtension` beneath optional `Projection` / `SubqueryAlias` layers,
+/// mapping the `ROW_NUMBER()` column name upward to the filter's schema.
+fn find_window_ext_and_col(
+    plan: &LogicalPlan,
+) -> Option<(Column, &crate::extension::window_fn::WindowFunctionExtension)> {
+    match plan {
+        LogicalPlan::Extension(Extension { node }) => {
+            let ext = node
+                .as_any()
+                .downcast_ref::<crate::extension::window_fn::WindowFunctionExtension>()?;
+            if !ext.key_fields.is_empty() {
+                // Only valid when partitioned solely by the window (1 partition per window bin).
+                return None;
+            }
+            let LogicalPlan::Window(win) = &ext.window_plan else {
+                return None;
+            };
+            let col = is_row_number_window(win)?;
+            Some((col, ext))
+        }
+        LogicalPlan::SubqueryAlias(sa) => {
+            let (col, ext) = find_window_ext_and_col(&sa.input)?;
+            let idx = sa.input.schema().index_of_column(&col).ok()?;
+            let (q, f) = sa.schema.qualified_field(idx);
+            Some((Column::new(q.cloned(), f.name()), ext))
+        }
+        LogicalPlan::Projection(proj) => {
+            let (col, ext) = find_window_ext_and_col(&proj.input)?;
+            for (i, expr) in proj.expr.iter().enumerate() {
+                if let Expr::Column(c) = expr.clone().unalias()
+                    && c.name == col.name
+                {
+                    let (q, f) = proj.schema.qualified_field(i);
+                    return Some((Column::new(q.cloned(), f.name()), ext));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn set_window_ext_fetch(plan: LogicalPlan, fetch: usize) -> Result<Transformed<LogicalPlan>> {
+    match plan {
+        LogicalPlan::Extension(Extension { node }) => {
+            if let Some(ext) = node
+                .as_any()
+                .downcast_ref::<crate::extension::window_fn::WindowFunctionExtension>()
+                && let LogicalPlan::Window(win) = &ext.window_plan
+                && let LogicalPlan::Sort(sort) = win.input.as_ref()
+            {
+                let new_fetch = Some(sort.fetch.map_or(fetch, |prev| prev.min(fetch)));
+                if new_fetch == sort.fetch {
+                    return Ok(Transformed::no(LogicalPlan::Extension(Extension { node })));
+                }
+                let new_sort = LogicalPlan::Sort(Sort {
+                    expr: sort.expr.clone(),
+                    input: sort.input.clone(),
+                    fetch: new_fetch,
+                });
+                let new_win = LogicalPlan::Window(Window::try_new(
+                    win.window_expr.clone(),
+                    Arc::new(new_sort),
+                )?);
+                let new_ext = crate::extension::window_fn::WindowFunctionExtension::new(
+                    new_win,
+                    ext.key_fields.clone(),
+                );
+                return Ok(Transformed::yes(LogicalPlan::Extension(Extension {
+                    node: Arc::new(new_ext),
+                })));
+            }
+            Ok(Transformed::no(LogicalPlan::Extension(Extension { node })))
+        }
+        LogicalPlan::SubqueryAlias(sa) => {
+            let inner = set_window_ext_fetch(Arc::unwrap_or_clone(sa.input), fetch)?;
+            if inner.transformed {
+                Ok(Transformed::yes(LogicalPlan::SubqueryAlias(
+                    datafusion::logical_expr::SubqueryAlias::try_new(
+                        Arc::new(inner.data),
+                        sa.alias,
+                    )?,
+                )))
+            } else {
+                Ok(Transformed::no(LogicalPlan::SubqueryAlias(
+                    datafusion::logical_expr::SubqueryAlias::try_new(
+                        Arc::new(inner.data),
+                        sa.alias,
+                    )?,
+                )))
+            }
+        }
+        LogicalPlan::Projection(proj) => {
+            let inner = set_window_ext_fetch(Arc::unwrap_or_clone(proj.input), fetch)?;
+            if inner.transformed {
+                Ok(Transformed::yes(LogicalPlan::Projection(
+                    Projection::try_new_with_schema(proj.expr, Arc::new(inner.data), proj.schema)?,
+                )))
+            } else {
+                Ok(Transformed::no(LogicalPlan::Projection(
+                    Projection::try_new_with_schema(proj.expr, Arc::new(inner.data), proj.schema)?,
+                )))
+            }
+        }
+        other => Ok(Transformed::no(other)),
+    }
+}
+
+/// Push `ROW_NUMBER() <= N` bounds into the `Sort` inside `WindowFunctionExtension`
+/// (`CypherLean/Optimize/WinFrameTopN.lean`).
+///
+/// When a window function is partitioned solely by the streaming window (`key_fields.is_empty()`),
+/// each window bin is a single partition, so setting `Sort.fetch = Some(N)` lets DataFusion use
+/// a bounded `O(M log N)` Top-K sort instead of sorting all rows in the window.
+pub(crate) fn push_window_top_n_fetch(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let res = plan.transform_up(|node| {
+        let LogicalPlan::Filter(filter) = node else {
+            return Ok(Transformed::no(node));
+        };
+        let Some((row_num_col, _)) = find_window_ext_and_col(&filter.input) else {
+            return Ok(Transformed::no(LogicalPlan::Filter(filter)));
+        };
+        let Some(fetch) = extract_row_number_upper_bound(&filter.predicate, &row_num_col) else {
+            return Ok(Transformed::no(LogicalPlan::Filter(filter)));
+        };
+        let updated = set_window_ext_fetch(Arc::unwrap_or_clone(filter.input), fetch)?;
+        if updated.transformed {
+            Ok(Transformed::yes(LogicalPlan::Filter(Filter::try_new(
+                filter.predicate,
+                Arc::new(updated.data),
+            )?)))
+        } else {
+            Ok(Transformed::no(LogicalPlan::Filter(Filter::try_new(
+                filter.predicate,
+                Arc::new(updated.data),
+            )?)))
+        }
+    })?;
+    Ok(res.data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1782,5 +1993,103 @@ mod lookup_preagg_tests {
             tumble_agg_count, 2,
             "expected pre-agg TumblingWindowAggregate before LookupJoin + rollup InstantWindow after"
         );
+    }
+}
+
+#[cfg(test)]
+mod window_topn_tests {
+    use crate::extension::window_fn::WindowFunctionExtension;
+    use crate::tables::{Insert, Table};
+    use crate::{ArroyoSchemaProvider, parse_sql, rewrite_plan};
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::logical_expr::{Extension, LogicalPlan};
+
+    fn get_window_sort_fetch(sql: &str) -> Option<usize> {
+        let mut provider = ArroyoSchemaProvider::new();
+        let stmts = parse_sql(sql).unwrap();
+        let mut final_plan = None;
+        for stmt in stmts {
+            if let Some(table) = Table::try_from_statement(&stmt, &provider).unwrap() {
+                provider.insert_table(table);
+            } else {
+                let insert = Insert::try_from_statement(&stmt, &mut provider).unwrap();
+                let lp = match insert {
+                    Insert::Anonymous { logical_plan } => logical_plan,
+                    Insert::InsertQuery { logical_plan, .. } => logical_plan,
+                };
+                final_plan = Some(rewrite_plan(lp, &provider).unwrap());
+            }
+        }
+        let mut fetch = None;
+        let _ = final_plan.unwrap().apply(|node| {
+            if let LogicalPlan::Extension(Extension { node }) = node
+                && let Some(ext) = node.as_any().downcast_ref::<WindowFunctionExtension>()
+                && let LogicalPlan::Window(win) = &ext.window_plan
+                && let LogicalPlan::Sort(sort) = win.input.as_ref()
+            {
+                fetch = sort.fetch;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        fetch
+    }
+
+    #[test]
+    fn test_window_top_n_fetch_pushed_for_single_partition_per_window() {
+        let sql = r#"
+        CREATE TABLE events (
+            tag TEXT NOT NULL
+        ) WITH (
+            connector = 'kafka',
+            bootstrap_servers = 'localhost:9092',
+            topic = 'events',
+            type = 'source',
+            format = 'json'
+        );
+
+        SELECT * FROM (
+            SELECT *, ROW_NUMBER() OVER (
+                PARTITION BY window
+                ORDER BY cnt DESC
+            ) AS row_num
+            FROM (
+                SELECT tag, COUNT(*) AS cnt, tumble(INTERVAL '1 minute') AS window
+                FROM events
+                GROUP BY tag, window
+            )
+        ) WHERE row_num <= 5;
+        "#;
+
+        assert_eq!(get_window_sort_fetch(sql), Some(5));
+    }
+
+    #[test]
+    fn test_window_top_n_fetch_not_pushed_with_extra_partition_key() {
+        let sql = r#"
+        CREATE TABLE events (
+            region TEXT NOT NULL,
+            tag TEXT NOT NULL
+        ) WITH (
+            connector = 'kafka',
+            bootstrap_servers = 'localhost:9092',
+            topic = 'events',
+            type = 'source',
+            format = 'json'
+        );
+
+        SELECT * FROM (
+            SELECT *, ROW_NUMBER() OVER (
+                PARTITION BY window, region
+                ORDER BY cnt DESC
+            ) AS row_num
+            FROM (
+                SELECT region, tag, COUNT(*) AS cnt, tumble(INTERVAL '1 minute') AS window
+                FROM events
+                GROUP BY region, tag, window
+            )
+        ) WHERE row_num <= 5;
+        "#;
+
+        assert_eq!(get_window_sort_fetch(sql), None);
     }
 }

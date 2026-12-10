@@ -753,6 +753,7 @@ pub fn rewrite_plan(
         .data;
 
     let rewritten_plan = optimizer::post_rewrite_pushdown_filters(rewritten_plan)?;
+    let rewritten_plan = optimizer::push_window_top_n_fetch(rewritten_plan)?;
 
     // check for window functions
     rewritten_plan.visit_with_subqueries(&mut TimeWindowUdfChecker {})?;
